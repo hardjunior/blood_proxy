@@ -1,8 +1,10 @@
 param(
     [int]$ProxyPort = 8082,
     [int]$WebPort = 8081,
+    [int]$PortalPort = 8080,
     [string]$ViewFilter = "",
-    [string]$MitmwebPath = ""
+    [string]$MitmwebPath = "",
+    [switch]$DisableIngest
 )
 
 $candidates = @()
@@ -32,12 +34,18 @@ if (-not $mitmweb) {
     exit 1
 }
 
+$baseDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+$addon = Join-Path $baseDir "mitm_ingest.py"
+
 $argsList = @(
     "--listen-host", "127.0.0.1",
     "--listen-port", "$ProxyPort",
     "--web-host", "127.0.0.1",
     "--web-port", "$WebPort"
 )
+if (-not $DisableIngest -and (Test-Path -LiteralPath $addon -PathType Leaf)) {
+    $argsList += @("-s", $addon, "--set", "blood_ingest_url=http://127.0.0.1:$PortalPort/api/ingest")
+}
 if ($ViewFilter -and $ViewFilter.Trim().Length -gt 0) {
     $argsList += @("--set", "view_filter=$($ViewFilter.Trim())")
 }
@@ -46,6 +54,9 @@ Write-Host "Iniciando mitmweb..."
 Write-Host "  Executavel       : $mitmweb"
 Write-Host "  Proxy HTTP/HTTPS : http://127.0.0.1:$ProxyPort"
 Write-Host "  Interface Web    : http://127.0.0.1:$WebPort"
+if (-not $DisableIngest -and (Test-Path -LiteralPath $addon -PathType Leaf)) {
+    Write-Host "  Ingest portal    : http://127.0.0.1:$PortalPort/api/ingest"
+}
 if ($ViewFilter -and $ViewFilter.Trim().Length -gt 0) {
     Write-Host "  Filtro aplicado  : $($ViewFilter.Trim())"
 }

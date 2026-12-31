@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  windows-release:
+    name: Build & publish Windows ZIP
+    runs-on: windows-latest
+    env:
+      BLOOD_VERSION: "0.0.28"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        shell: pwsh
+        run: |
+          $script = Join-Path $env:RUNNER_TEMP "install-blood.ps1"
+          Invoke-WebRequest -Uri "https://blood-lang.org/install.ps1" -OutFile $script -UseBasicParsing
+          pwsh -NoProfile -File $script -Version $env:BLOOD_VERSION
+          "$env:LOCALAPPDATA\Programs\Blood\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Install LLVM
+        shell: pwsh
+        run: |
+          winget install --id LLVM.LLVM -e --silent --accept-package-agreements --accept-source-agreements
+          "C:\Program Files\LLVM\bin" | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+
+      - name: Build, test & package release
+        shell: pwsh
+        run: |
+          $env:BLOOD_CC = "C:\Program Files\LLVM\bin\clang.exe"
+          .\orchestrator.ps1 -Stage audit
+          .\orchestrator.ps1 -Stage scripts
+          .\orchestrator.ps1 -Stage check
+          .\orchestrator.ps1 -Stage test
+          .\orchestrator.ps1 -Stage lint
+          .\orchestrator.ps1 -Stage build
+          .\orchestrator.ps1 -Stage integration
+          .\orchestrator.ps1 -Stage package
+
+      - name: Upload GitHub Release assets
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/blood_proxy-*-windows-x86_64.zip
+            dist/SHA256SUMS.txt

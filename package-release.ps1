@@ -36,6 +36,7 @@ $copyFiles = @(
     $ExePath,
     "README.md",
     "LICENSE",
+    "mitm_ingest.py",
     "start-mitmweb.ps1",
     "start-chrome-proxy.ps1",
     "launch-app-proxy.ps1",
@@ -46,6 +47,7 @@ foreach ($f in $copyFiles) {
 }
 Copy-Item -Recurse -LiteralPath "docs" -Destination (Join-Path $stageDir "docs")
 Copy-Item -Recurse -LiteralPath "specs" -Destination (Join-Path $stageDir "specs")
+Copy-Item -Recurse -LiteralPath "extension" -Destination (Join-Path $stageDir "extension")
 
 Compress-Archive -Path $stageDir -DestinationPath $zipPath -Force
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $zipPath).Hash.ToLowerInvariant()

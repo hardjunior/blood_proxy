@@ -2,7 +2,7 @@
 namespace blood_proxy
 
 pub fn usage() -> str {
-    "blood_proxy - portal guiado, proxy HTTP/1.1 concorrente & workbench\n\nUsage:\n  blood_proxy                                           Abre o portal em http://127.0.0.1:8080/\n  blood_proxy proxy [port] [--no-open] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]\n  blood_proxy app <app.exe> [port] [args]               Inicia um .exe configurado para o proxy\n  blood_proxy repeater <file> [host:port] [--timeout-ms N]\n  blood_proxy curl <raw-http-file>                      Converte requisicao HTTP/1.1 em comando curl.exe\n  blood_proxy decode <op> <text>                        base64-enc | base64-dec | hex-enc | hex-dec | url-enc | url-dec\n  blood_proxy inspect <raw-http-file>                   Analisa e exibe uma requisicao HTTP/1.1 salva\n  blood_proxy help                                      Mostra esta ajuda\n"
+    "blood_proxy - portal guiado, proxy HTTP/1.1 concorrente & workbench\n\nUsage:\n  blood_proxy                                           Abre o portal em http://127.0.0.1:8080/\n  blood_proxy proxy [port] [--no-open] [--no-persist] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]\n  blood_proxy app <app.exe> [port] [args]               Inicia um .exe configurado para o proxy\n  blood_proxy repeater <file> [host:port] [--timeout-ms N]\n  blood_proxy curl <raw-http-file>                      Converte requisicao HTTP/1.1 em comando curl.exe\n  blood_proxy decode <op> <text>                        base64-enc | base64-dec | hex-enc | hex-dec | url-enc | url-dec\n  blood_proxy inspect <raw-http-file>                   Analisa e exibe uma requisicao HTTP/1.1 salva\n  blood_proxy help                                      Mostra esta ajuda\n"
 }
 
 pub fn run_decode(op: str, text: str) -> str fails { std.Malformed } {
@@ -53,6 +53,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                     let a: view str = args[i]
                     if a == "--no-open" {
                         cfg.auto_open = false
+                        i += 1
+                        continue
+                    }
+                    if a == "--no-persist" {
+                        cfg.no_persist = true
                         i += 1
                         continue
                     }

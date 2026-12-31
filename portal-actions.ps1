@@ -4,6 +4,7 @@ param(
     [string]$Action,
     [int]$ProxyPort = 8082,
     [int]$WebPort = 8081,
+    [int]$PortalPort = 8080,
     [string]$Url = "http://mitm.it",
     [string]$ViewFilter = "",
     [string]$ExePath = "",
@@ -20,7 +21,7 @@ switch ($Action) {
             Write-Error "Script nao encontrado: $script"
             exit 2
         }
-        $argList = @("-NoProfile", "-File", $script, "-ProxyPort", "$ProxyPort", "-WebPort", "$WebPort")
+        $argList = @("-NoProfile", "-File", $script, "-ProxyPort", "$ProxyPort", "-WebPort", "$WebPort", "-PortalPort", "$PortalPort")
         if ($ViewFilter -and $ViewFilter.Trim().Length -gt 0) {
             $argList += @("-ViewFilter", $ViewFilter.Trim())
         }

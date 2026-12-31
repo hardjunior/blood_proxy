@@ -9,6 +9,7 @@ pub struct ProxyConfig {
     pub workers: u64
     pub history_file: str
     pub collections_file: str
+    pub no_persist: bool
 }
 
 pub fn ProxyConfig.default(port: u16, auto_open: bool) -> ProxyConfig {
@@ -19,6 +20,7 @@ pub fn ProxyConfig.default(port: u16, auto_open: bool) -> ProxyConfig {
         workers: 4,
         history_file: "",
         collections_file: "",
+        no_persist: false,
     }
 }
 
@@ -424,6 +426,66 @@ priv fn handle_portal_request(
         send_json(client, std.json.encode(ActionResult { ok: removed, message: msg }))?
         return "[portal] collections/delete #${payload.id} ok=$removed"
     }
+    if req.method == "POST" && req.origin_path.starts_with("/api/ingest") {
+        let body_str = std.text.from_utf8_lossy(raw_body)
+        let payload = std.json.decode<IngestPayload>(body_str) catch {
+            std.json.Bad { .. } => {
+                send_json(client, std.json.encode(CollectionSaveResult { ok: false, message: "JSON invalido", id: 0 }))?
+                return "[portal] /api/ingest bad json"
+            },
+        }
+        if payload.host.trim().is_empty() {
+            send_json(client, std.json.encode(CollectionSaveResult { ok: false, message: "Host obrigatorio", id: 0 }))?
+            return "[portal] /api/ingest missing host"
+        }
+        let target_path = if payload.target.is_empty() { "/" } else { payload.target.clone() }
+        let synth = HttpRequest {
+            method: if payload.method.is_empty() { "GET" } else { payload.method.clone() },
+            target: target_path.clone(),
+            version: "HTTP/1.1",
+            headers: [],
+            body: "",
+            host: payload.host.trim().clone(),
+            port: if payload.port == 0 { 443 } else { payload.port },
+            origin_path: target_path,
+        }
+        let id = history_mutex.with { h =>
+            h.record_meta(
+                synth,
+                payload.status,
+                payload.req_bytes,
+                payload.resp_bytes,
+                PayloadFlags { is_binary: payload.is_binary, decoded_chunked: payload.decoded_chunked },
+                payload.raw_request,
+                payload.raw_response,
+            )
+        }
+        flush_history_if_configured(cfg.history_file, history_mutex)
+        send_json(client, std.json.encode(CollectionSaveResult { ok: true, message: "Ingerido (#$id)", id }))?
+        return "[ingest] #$id ${payload.status} ${payload.method} ${payload.host}"
+    }
+    if req.method == "POST" && req.origin_path.starts_with("/api/history/clear") {
+        history_mutex.with { h => h.clear() }
+        flush_history_if_configured(cfg.history_file, history_mutex)
+        send_json(client, std.json.encode(ActionResult { ok: true, message: "Historico limpo" }))?
+        return "[portal] POST /api/history/clear"
+    }
+    if req.method == "POST" && req.origin_path.starts_with("/api/history/delete") {
+        let body_str = std.text.from_utf8_lossy(raw_body)
+        let payload = std.json.decode<HistoryDeletePayload>(body_str) catch {
+            std.json.Bad { .. } => {
+                send_json(client, std.json.encode(ActionResult { ok: false, message: "JSON invalido" }))?
+                return "[portal] /api/history/delete bad json"
+            },
+        }
+        let removed = history_mutex.with { h => h.remove_by_id(payload.id) }
+        if removed {
+            flush_history_if_configured(cfg.history_file, history_mutex)
+        }
+        let msg = if removed { "Entrada #${payload.id} removida" } else { "Entrada #${payload.id} nao encontrada" }
+        send_json(client, std.json.encode(ActionResult { ok: removed, message: msg }))?
+        return "[portal] POST /api/history/delete #${payload.id} ok=$removed"
+    }
     if req.origin_path.starts_with("/api/start-mitmweb") {
         let raw_vf = extract_query_param(req.origin_path, "filter")
         let vf = if raw_vf.is_empty() {
@@ -431,7 +493,7 @@ priv fn handle_portal_request(
         } else {
             raw_vf
         }
-        let res = run_portal_action(mitmweb_action_args(8082, 8081, vf))
+        let res = run_portal_action(mitmweb_action_args(8082, 8081, cfg.port, vf))
         send_json(client, std.json.encode(res))?
         return "[portal] start-mitmweb ok=${res.ok}"
     }
@@ -505,13 +567,34 @@ pub fn serve_proxy(
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let workers = if cfg.workers == 0 { 1 } else if cfg.workers > 64 { 64 } else { cfg.workers }
-    let initial_history = load_history_file(cfg.history_file)
-    let collections = load_collection_file(cfg.collections_file)
-    std.sys.Stdio.write_out("blood_proxy listening on http://127.0.0.1:${cfg.port}\n")?
-    std.sys.Stdio.write_out("Portal Guiado: http://127.0.0.1:${cfg.port}/\n")?
-    std.sys.Stdio.write_out("Workers: $workers | Timeout: ${cfg.upstream_timeout_ms}ms | Historico carregado: ${initial_history.len()} | Colecoes: ${collections.items.len()}\n")?
-    if cfg.auto_open {
-        open_browser_url("http://127.0.0.1:${cfg.port}/") catch {
+    let effective_hist = cfg.history_file.clone()
+    let effective_col = cfg.collections_file.clone()
+    if !cfg.no_persist && (effective_hist.trim().is_empty() || effective_col.trim().is_empty()) {
+        if ensure_default_data_dir() is .Some(dir) {
+            if effective_hist.trim().is_empty() {
+                effective_hist = std.path.join(dir, "history.jsonl")
+            }
+            if effective_col.trim().is_empty() {
+                effective_col = std.path.join(dir, "collections.json")
+            }
+        }
+    }
+    let resolved_cfg = ProxyConfig {
+        port: cfg.port,
+        auto_open: cfg.auto_open,
+        upstream_timeout_ms: cfg.upstream_timeout_ms,
+        workers,
+        history_file: effective_hist,
+        collections_file: effective_col,
+        no_persist: cfg.no_persist,
+    }
+    let initial_history = load_history_file(resolved_cfg.history_file)
+    let collections = load_collection_file(resolved_cfg.collections_file)
+    std.sys.Stdio.write_out("blood_proxy listening on http://127.0.0.1:${resolved_cfg.port}\n")?
+    std.sys.Stdio.write_out("Portal Guiado: http://127.0.0.1:${resolved_cfg.port}/\n")?
+    std.sys.Stdio.write_out("Workers: $workers | Timeout: ${resolved_cfg.upstream_timeout_ms}ms | Historico: ${initial_history.len()} | Colecoes: ${collections.items.len()}\n")?
+    if resolved_cfg.auto_open {
+        open_browser_url("http://127.0.0.1:${resolved_cfg.port}/") catch {
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("Aviso: nao foi possivel abrir o navegador automaticamente."),
         }
     }
@@ -545,7 +628,7 @@ pub fn serve_proxy(
                 }
             }
             if drained_any {
-                flush_history_if_configured(cfg.history_file, history_mutex)
+                flush_history_if_configured(resolved_cfg.history_file, history_mutex)
             }
             let accepted = try std.sys.Net.accept(listener)
             match accepted {
@@ -573,8 +656,8 @@ pub fn serve_proxy(
                         .Ok((req, raw_body)) => {
                             let req_preview = std.text.from_utf8_lossy(raw_req_bytes)
                             let req_is_bin = is_binary_bytes(raw_req_bytes)
-                            if (req.method == "GET" || req.method == "POST") && is_dashboard_request(req, cfg.port) {
-                                let line = handle_portal_request(client, req, raw_body.view_of(), history_mutex, mut collections, cfg) catch {
+                            if (req.method == "GET" || req.method == "POST") && is_dashboard_request(req, resolved_cfg.port) {
+                                let line = handle_portal_request(client, req, raw_body.view_of(), history_mutex, mut collections, resolved_cfg) catch {
                                     std.sys.IoError { .. } => "[io-error] portal client dropped",
                                 }
                                 std.sys.Net.close_quiet(move client)
@@ -584,10 +667,10 @@ pub fn serve_proxy(
                                 continue
                             }
                             if req.method == "CONNECT" {
-                                let msg = "CONNECT tunneling (HTTPS MITM) is intentionally disabled in blood_proxy. Use mitmweb via the portal on http://127.0.0.1:${cfg.port}/."
+                                let msg = "CONNECT tunneling (HTTPS MITM) is intentionally disabled in blood_proxy. Use mitmweb via the portal on http://127.0.0.1:${resolved_cfg.port}/."
                                 let resp = http_error_response(501, "Not Implemented", msg)
                                 let id = history_mutex.with { h => h.record(req, 501, req_preview, resp) }
-                                flush_history_if_configured(cfg.history_file, history_mutex)
+                                flush_history_if_configured(resolved_cfg.history_file, history_mutex)
                                 std.sys.Net.send(client, resp) catch {
                                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("failed sending 501"),
                                 }
@@ -635,7 +718,7 @@ pub fn serve_proxy(
         }
         logs.close()
     }
-    flush_history_if_configured(cfg.history_file, history_mutex)
+    flush_history_if_configured(resolved_cfg.history_file, history_mutex)
     ch.close_drain { move job => close_job(move job) }
     logs.release()
     let _ = std.sync.Mutex.into_inner(move history_mutex)

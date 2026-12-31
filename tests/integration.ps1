@@ -64,6 +64,11 @@ try {
                 `$b = [byte[]](0x89, 0x50, 0x4E, 0x47, 0xFF, 0x00, 0xFE, 0xAB)
                 `$h = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Type: application/octet-stream`r`nContent-Length: `$(`$b.Length)`r`nConnection: close`r`n`r`n")
                 `$s.Write(`$h, 0, `$h.Length); `$s.Write(`$b, 0, `$b.Length)
+            } elseif (`$first -match "/slow") {
+                Start-Sleep -Milliseconds 300
+                `$b = [System.Text.Encoding]::ASCII.GetBytes("slow-ok")
+                `$h = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: `$(`$b.Length)`r`nConnection: close`r`n`r`n")
+                `$s.Write(`$h, 0, `$h.Length); `$s.Write(`$b, 0, `$b.Length)
             } else {
                 `$b = [System.Text.Encoding]::ASCII.GetBytes("ok")
                 `$h = [System.Text.Encoding]::ASCII.GetBytes("HTTP/1.1 200 OK`r`nContent-Length: 2`r`nConnection: close`r`n`r`n")
@@ -168,6 +173,30 @@ try {
     $b64 = & $ExePath decode base64-enc "phase4"
     $dec = & $ExePath decode base64-dec $b64
     Assert-True ($dec -eq "phase4") "CLI decode base64 roundtrip"
+
+    # 10. Unified ingest API (mitm_ingest.py / extension) + history delete & clear
+    $ingBody = @{
+        method = "POST"
+        host = "example.org"
+        port = 443
+        target = "/api/ingested"
+        status = 201
+        req_bytes = 90
+        resp_bytes = 42
+        is_binary = $false
+        decoded_chunked = $false
+        raw_request = "POST https://example.org:443/api/ingested HTTP/1.1`r`nHost: example.org`r`n`r`n{}"
+        raw_response = "HTTP/1.1 201 Created`r`nContent-Type: application/json`r`n`r`n{`"ok`":true}"
+    } | ConvertTo-Json -Compress
+    $ing = (curl.exe -sS --max-time 5 -X POST -H "Content-Type: application/json" --data-raw $ingBody "http://127.0.0.1:$ProxyPort/api/ingest") | ConvertFrom-Json
+    Assert-True ($ing.ok -and $ing.id -gt 0) "POST /api/ingest recorded HTTPS flow"
+    $stIng = (curl.exe -sS --max-time 5 "http://127.0.0.1:$ProxyPort/api/status") | ConvertFrom-Json
+    Assert-True ($null -ne $stIng.ca_cert_trusted) "/api/status includes ca_cert_trusted field"
+    $delEntry = (curl.exe -sS --max-time 5 -X POST -H "Content-Type: application/json" --data-raw (@{ id = $ing.id } | ConvertTo-Json -Compress) "http://127.0.0.1:$ProxyPort/api/history/delete") | ConvertFrom-Json
+    Assert-True ($delEntry.ok) "POST /api/history/delete removed ingested entry"
+    $clr = (curl.exe -sS --max-time 5 -X POST "http://127.0.0.1:$ProxyPort/api/history/clear") | ConvertFrom-Json
+    $afterClr = @((curl.exe -sS --max-time 5 "http://127.0.0.1:$ProxyPort/history.json") | ConvertFrom-Json)
+    Assert-True ($clr.ok -and $afterClr.Count -eq 0) "POST /api/history/clear emptied history"
 
     Write-Host "Integration suite passed: $passed/$passed assertions."
 } finally {

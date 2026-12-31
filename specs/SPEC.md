@@ -1,6 +1,6 @@
 # Especificação Técnica — `blood_proxy`
 
-- **Versão do spec:** `1.3` (Fase 4)
+- **Versão do spec:** `1.4` (Unified Ingest + Tabbed Workbench + Extension)
 - **Escopo:** proxy HTTP/1.1 local, portal web guiado, filtros combinados, `repeater`, `decoder` e orquestração opcional de `mitmweb` no Windows.
 
 ## 1. Requisitos funcionais
@@ -26,7 +26,10 @@
 
 | Endpoint | Resposta | Campos / Comportamento |
 | :--- | :--- | :--- |
-| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, chrome_installed, captured_count, mitm_script_ready, upstream_timeout_ms, workers, history_persistent, collections_persistent }` |
+| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, ca_cert_trusted, chrome_installed, captured_count, mitm_script_ready, upstream_timeout_ms, workers, history_persistent, collections_persistent }` |
+| `POST /api/ingest` | `200 application/json` | JSON `IngestPayload`. Recebe fluxos HTTP/HTTPS do addon `mitm_ingest.py` ou da extensão opcional `extension/`. |
+| `POST /api/history/clear` | `200 application/json` | Limpa o histórico em memória e atualiza o JSONL. |
+| `POST /api/history/delete` | `200 application/json` | JSON: `{ id }`. Remove uma entrada do histórico e atualiza o JSONL. |
 | `GET /api/curl` | `200 application/json` | Query: `id`. Exporta a requisição `#id` como comando `curl.exe`. Retorna `{ ok, command, message }`. |
 | `GET /api/diff` | `200 application/json` | Query: `left`, `right`. Diff LCS linha a linha das respostas. Retorna `{ ok, message, left_id, right_id, same_count, add_count, del_count, lines }`. |
 | `POST /api/repeater/send` | `200 application/json` | JSON: `{ host, port, timeout_ms, raw_request }`. Encaminha ao upstream, registra no histórico e retorna `{ ok, error, history_id, status, is_binary, decoded_chunked, req_bytes, resp_bytes, raw_response }`. |

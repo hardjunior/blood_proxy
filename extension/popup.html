@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <title>blood_proxy Companion</title>
+  <link rel="stylesheet" href="popup.css">
+</head>
+<body>
+  <header>
+    <h1>blood_proxy</h1>
+    <span id="statusPill" class="pill offline">verificando...</span>
+  </header>
+
+  <section class="card">
+    <div class="label">Portal local</div>
+    <div class="row">
+      <input id="portInput" type="number" min="1" max="65535" value="8080">
+      <button id="btnOpenPortal" class="primary">Abrir Portal</button>
+    </div>
+    <div id="statusMeta" class="meta"></div>
+  </section>
+
+  <section class="card">
+    <div class="label">Aba ativa</div>
+    <div id="activeHost" class="code">-</div>
+    <div class="row wrap">
+      <button id="btnFilterPortal">Filtrar no portal</button>
+      <button id="btnCopyMitm">Copiar ~d filtro</button>
+      <button id="btnSendTab">Enviar ao hist&oacute;rico</button>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="label">Decoder r&aacute;pido</div>
+    <div class="row">
+      <select id="op">
+        <option value="b64e">Base64 Encode</option>
+        <option value="b64d">Base64 Decode</option>
+        <option value="hexe">Hex Encode</option>
+        <option value="hexd">Hex Decode</option>
+        <option value="urle">URL Encode</option>
+        <option value="urld">URL Decode</option>
+      </select>
+      <button id="btnDecode">Converter</button>
+    </div>
+    <textarea id="decIn" rows="2" placeholder="Entrada..."></textarea>
+    <textarea id="decOut" rows="2" readonly placeholder="Sa&iacute;da..."></textarea>
+  </section>
+
+  <div id="msg" class="msg"></div>
+  <script src="popup.js"></script>
+</body>
+</html>

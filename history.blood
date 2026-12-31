@@ -45,6 +45,26 @@ pub fn History.find_by_id(h: History, target_id: u64) -> Option<TrafficEntry> {
     .None
 }
 
+/// Removes all entries from the history (keeps `next_id` monotonic).
+pub fn History.clear(mut h: History) {
+    h.entries = []
+}
+
+/// Removes one entry by ID; returns true if an entry was removed.
+pub fn History.remove_by_id(mut h: History, target_id: u64) -> bool {
+    let kept: Vec<TrafficEntry> = []
+    let removed = false
+    for e in h.entries {
+        if e.id == target_id {
+            removed = true
+            continue
+        }
+        kept.push(e.clone())
+    }
+    h.entries = kept
+    removed
+}
+
 /// Flags describing HTTP payload characteristics stored alongside a transaction.
 @derive(Copy)
 pub struct PayloadFlags {

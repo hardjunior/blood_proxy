@@ -104,6 +104,17 @@ function Run-StageScripts {
     if ($totalErrors -gt 0) {
         throw "PowerShell syntax check failed ($totalErrors errors)."
     }
+    $manifestPath = Join-Path $RepoRoot "extension\manifest.json"
+    if (Test-Path -LiteralPath $manifestPath) {
+        $null = (Get-Content -LiteralPath $manifestPath -Raw) | ConvertFrom-Json
+        Write-Host "  [ok]   extension/manifest.json"
+    }
+    $pyAddon = Join-Path $RepoRoot "mitm_ingest.py"
+    if ((Test-Path -LiteralPath $pyAddon) -and (Get-Command "python" -ErrorAction SilentlyContinue)) {
+        & python -m py_compile $pyAddon
+        if ($LASTEXITCODE -ne 0) { throw "Python syntax check failed for mitm_ingest.py" }
+        Write-Host "  [ok]   mitm_ingest.py"
+    }
 }
 
 function Run-StageAnalyze {
@@ -175,7 +186,7 @@ function Run-StageSmoke {
     if (-not (Test-Path -LiteralPath $exePath)) {
         throw "Executable not found: $exePath (run -Stage build first)"
     }
-    $proc = Start-Process -FilePath $exePath -ArgumentList "proxy", "$SmokePort", "--no-open" -WorkingDirectory $RepoRoot -PassThru -WindowStyle Hidden
+    $proc = Start-Process -FilePath $exePath -ArgumentList "proxy", "$SmokePort", "--no-open", "--no-persist" -WorkingDirectory $RepoRoot -PassThru -WindowStyle Hidden
     try {
         Start-Sleep -Milliseconds 650
         $html = curl.exe -sS --max-time 5 "http://127.0.0.1:$SmokePort/"

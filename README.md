@@ -37,7 +37,10 @@ O **`blood_proxy`** é uma ferramenta local de depuração de tráfego HTTP/1.1 
 
 | Recurso | O que faz |
 | :--- | :--- |
-| **Portal guiado** | Abre automaticamente em `http://127.0.0.1:8080/` com status validado via `/api/status` (`blood_proxy`, `mitmweb`, certificado CA e Chrome). |
+| **Portal em abas** | Workbench em `http://127.0.0.1:8080/` com abas (`Início`, `Tráfego`, `Repeater`, `Coleções`, `Comparer`, `Decoder`, `Apps & Extensão`), *auto-refresh* `2s`, **Headers / Body (Pretty JSON) / Raw**, limpar/remover itens e checagem real de confiança do certificado CA no Windows. |
+| **Ingest HTTPS unificado** | Addon `mitm_ingest.py` envia fluxos HTTPS do `mitmweb` automaticamente para `POST /api/ingest` no mesmo portal, filtro, Diff e Repeater. |
+| **Persistência automática** | Histórico JSONL e coleções JSON salvos por padrão em `%LOCALAPPDATA%\blood-proxy\` (use `--no-persist` para modo volátil). |
+| **Extensão opcional (`extension/`)** | Extensão Manifest V3 para Chrome/Edge com status ao vivo, filtro por aba ativa, envio manual ao histórico e Decoder rápido. |
 | **Proxy HTTP/1.1** | Encaminha requisições com reescrita de *absolute-form* para *origin-form*, remove `Proxy-Connection` e força `Connection: close`. |
 | **Filtro automático** | Filtra por host, método, status (`2xx`/`3xx`/`4xx`/`5xx`/código) e substring de URL — e gera a expressão equivalente para `mitmweb` (ex.: `~d example.com ~m GET ~c 300-399 ~u /api`). |
 | **Histórico & exportação** | Visualizador no portal com Request/Response completos, além de `/history` (texto) e `/history.json` (JSON estruturado). |
@@ -138,7 +141,7 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | Comando | Descrição |
 | :--- | :--- |
 | `blood_proxy` | Sobe o portal em `http://127.0.0.1:8080/` e abre no navegador. |
-| `blood_proxy proxy [porta] [--no-open] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]` | Inicia o proxy/portal concorrente com timeout e persistência opcionais. |
+| `blood_proxy proxy [porta] [--no-open] [--no-persist] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]` | Inicia o proxy/portal concorrente (persistência em `%LOCALAPPDATA%\blood-proxy\` por padrão). |
 | `blood_proxy app <app.exe> [porta] [args]` | Inicia um `.exe` configurado para usar o proxy. |
 | `blood_proxy repeater <arquivo> [host:port] [--timeout-ms N]` | Reenvia uma requisição HTTP/1.1 salva. |
 | `blood_proxy curl <arquivo>` | Converte uma requisição HTTP/1.1 salva em comando `curl.exe`. |
@@ -180,6 +183,8 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | `orchestrator.ps1` | Pipeline unificado de auditoria, checagem, build e smoke test |
 | `docs/` | Arquitetura e guia de desenvolvimento |
 | `specs/` | Especificação técnica (`SPEC.md`) e roadmap (`ROADMAP.md`) |
+| `mitm_ingest.py` | Addon `mitmproxy` que encaminha fluxos HTTPS para `POST /api/ingest` |
+| `extension/` | Extensão opcional Manifest V3 para Chrome/Edge (`blood_proxy Companion`) |
 | `assets/banner.png` | Banner do repositório |
 
 <a id="seguranca"></a>
