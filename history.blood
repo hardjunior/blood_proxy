@@ -35,6 +35,16 @@ pub fn History.len(h: History) -> u64 {
     h.entries.len()
 }
 
+/// Returns a cloned copy of the transaction with `target_id`, if present.
+pub fn History.find_by_id(h: History, target_id: u64) -> Option<TrafficEntry> {
+    for e in h.entries {
+        if e.id == target_id {
+            return .Some(e.clone())
+        }
+    }
+    .None
+}
+
 /// Flags describing HTTP payload characteristics stored alongside a transaction.
 @derive(Copy)
 pub struct PayloadFlags {

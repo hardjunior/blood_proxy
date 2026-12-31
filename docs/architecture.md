@@ -62,6 +62,7 @@ flowchart TD
 | `http_msg.blood` | Domínio puro | Parsing/serialização HTTP/1.1, split host/porta (IPv4/IPv6), reescrita para *origin-form*. |
 | `history.blood` | Domínio puro | Armazenamento em memória, `TrafficFilter`, exportação JSON (`@derive(std.Json)`) e gerador de filtro `mitmweb`. |
 | `decoder.blood` | Domínio puro | Codecs Base64, Hex e URL sobre `std.enc` e `std.url`. |
+| `workbench.blood` | Domínio + persistência | Exportação `curl`, diff LCS (`Comparer`), coleções salvas do Repeater (JSON) e persistência JSONL atômica do histórico. |
 
 ## Decisões de design
 

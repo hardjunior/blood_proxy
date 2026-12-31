@@ -2,12 +2,13 @@
 namespace blood_proxy
 
 /// Runtime configuration for the HTTP/1.1 proxy server.
-@derive(Copy)
 pub struct ProxyConfig {
     pub port: u16
     pub auto_open: bool
     pub upstream_timeout_ms: u64
     pub workers: u64
+    pub history_file: str
+    pub collections_file: str
 }
 
 pub fn ProxyConfig.default(port: u16, auto_open: bool) -> ProxyConfig {
@@ -16,7 +17,15 @@ pub fn ProxyConfig.default(port: u16, auto_open: bool) -> ProxyConfig {
         auto_open,
         upstream_timeout_ms: 10_000,
         workers: 4,
+        history_file: "",
+        collections_file: "",
     }
+}
+
+/// Copyable subset passed to concurrent upstream worker tasks.
+@derive(Copy)
+priv struct WorkerConfig {
+    pub upstream_timeout_ms: u64
 }
 
 /// Converts milliseconds into `std.os.Timespec` (`0` disables timeout).
@@ -163,11 +172,11 @@ priv fn close_job(move job: UpstreamJob) needs { std.sys.Net } {
 priv fn run_upstream_job(
     move job: UpstreamJob,
     history_mutex: view std.sync.Mutex<History>,
-    cfg: ProxyConfig,
+    wcfg: WorkerConfig,
 ) -> str needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError } {
     let UpstreamJob { client, req, raw_body, req_bytes_len, req_preview, req_is_bin } = move job
     defer std.sys.Net.close_quiet(move client)
-    let (raw_resp, was_chunked) = forward_request_bytes(req, raw_body.view_of(), cfg.upstream_timeout_ms) catch {
+    let (raw_resp, was_chunked) = forward_request_bytes(req, raw_body.view_of(), wcfg.upstream_timeout_ms) catch {
         std.sys.IoError { .. } => {
             let resp = http_error_response(502, "Bad Gateway", "Upstream connection failed or timed out")
             let id = history_mutex.with { h => h.record(req, 502, req_preview, resp) }
@@ -215,18 +224,203 @@ priv fn run_upstream_job(
     "#$id $status ${req.method} http://${req.host}:${req.port}${req.origin_path} (req=${req_bytes_len}B resp=${raw_resp.len()}B)$tags"
 }
 
-/// Handles a local portal/API request on the main thread (which holds `Fs`, `Env`, `Process`).
+/// Persists history to JSONL when `--history-file` is configured.
+priv fn flush_history_if_configured(
+    history_file: str,
+    history_mutex: view std.sync.Mutex<History>,
+) needs { std.sys.Fs, std.sys.Stdio } {
+    if history_file.trim().is_empty() {
+        return
+    }
+    let snapshot = history_mutex.with { h => history_to_jsonl(h) }
+    let bytes = std.bytes.of_str(snapshot)
+    std.sys.Fs.write_atomic(history_file, bytes.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("Aviso: falha ao salvar historico JSONL."),
+    }
+}
+
+/// Handles a local portal/API request on the main thread (which holds `Fs`, `Env`, `Process`, `Dns`).
 priv fn handle_portal_request(
     client: std.os.Fd,
     req: HttpRequest,
+    raw_body: [u8],
     history_mutex: view std.sync.Mutex<History>,
+    mut collections: CollectionStore,
     cfg: ProxyConfig,
-) -> str needs { std.sys.Net, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } fails { std.sys.IoError } {
     if req.origin_path.starts_with("/api/status") {
         let captured = history_mutex.with { h => h.len() }
-        let st = collect_portal_status(cfg.port, captured, cfg.upstream_timeout_ms, cfg.workers)
+        let st = collect_portal_status(
+            cfg.port,
+            captured,
+            cfg.upstream_timeout_ms,
+            cfg.workers,
+            !cfg.history_file.trim().is_empty(),
+            !cfg.collections_file.trim().is_empty(),
+        )
         send_json(client, std.json.encode(st))?
         return "[portal] GET /api/status"
+    }
+    if req.origin_path.starts_with("/api/curl") {
+        let id_s = extract_query_param(req.origin_path, "id")
+        let id_opt: Option<u64> = try std.num.parse_u64(id_s)
+        let .Some(target_id) = id_opt else {
+            let bad = CurlResult { ok: false, command: "", message: "Parametro id invalido" }
+            send_json(client, std.json.encode(bad))?
+            return "[portal] /api/curl bad id"
+        }
+        let found = history_mutex.with { h => h.find_by_id(target_id) }
+        let .Some(entry) = found else {
+            let miss = CurlResult { ok: false, command: "", message: "Registro #$target_id nao encontrado" }
+            send_json(client, std.json.encode(miss))?
+            return "[portal] /api/curl not found #$target_id"
+        }
+        let parsed = parse_request(entry.raw_request) catch {
+            ParseError.Empty | ParseError.IncompleteHeaders | ParseError.BadStartLine | ParseError.BadHeader | ParseError.MissingHost | ParseError.BadPort | ParseError.BadChunked => {
+                let err_res = CurlResult { ok: false, command: "", message: "Falha ao converter request #$target_id" }
+                send_json(client, std.json.encode(err_res))?
+                return "[portal] /api/curl parse error #$target_id"
+            },
+        }
+        let res = CurlResult { ok: true, command: to_curl_command(parsed), message: "ok" }
+        send_json(client, std.json.encode(res))?
+        return "[portal] GET /api/curl?id=$target_id"
+    }
+    if req.origin_path.starts_with("/api/diff") {
+        let left_opt: Option<u64> = try std.num.parse_u64(extract_query_param(req.origin_path, "left"))
+        let right_opt: Option<u64> = try std.num.parse_u64(extract_query_param(req.origin_path, "right"))
+        let (.Some(lid), .Some(rid)) = (left_opt, right_opt) else {
+            let bad = DiffResult { ok: false, message: "Informe left e right validos", left_id: 0, right_id: 0, same_count: 0, add_count: 0, del_count: 0, lines: [] }
+            send_json(client, std.json.encode(bad))?
+            return "[portal] /api/diff bad ids"
+        }
+        let pair = history_mutex.with { h => (h.find_by_id(lid), h.find_by_id(rid)) }
+        let (.Some(le), .Some(re)) = pair else {
+            let miss = DiffResult { ok: false, message: "Um dos registros nao foi encontrado", left_id: lid, right_id: rid, same_count: 0, add_count: 0, del_count: 0, lines: [] }
+            send_json(client, std.json.encode(miss))?
+            return "[portal] /api/diff missing"
+        }
+        let res = build_diff_result(le, re)
+        send_json(client, std.json.encode(res))?
+        return "[portal] GET /api/diff?left=$lid&right=$rid"
+    }
+    if req.method == "POST" && req.origin_path.starts_with("/api/repeater/send") {
+        let body_str = std.text.from_utf8_lossy(raw_body)
+        let payload = std.json.decode<RepeaterPayload>(body_str) catch {
+            std.json.Bad { .. } => {
+                let bad = RepeaterResult { ok: false, error: "JSON invalido", history_id: 0, status: 0, is_binary: false, decoded_chunked: false, req_bytes: 0, resp_bytes: 0, raw_response: "" }
+                send_json(client, std.json.encode(bad))?
+                return "[portal] POST /api/repeater/send bad json"
+            },
+        }
+        let parsed = parse_request(payload.raw_request) catch {
+            ParseError.Empty | ParseError.IncompleteHeaders | ParseError.BadStartLine | ParseError.BadHeader | ParseError.MissingHost | ParseError.BadPort | ParseError.BadChunked => {
+                let bad = RepeaterResult { ok: false, error: "Requisicao HTTP/1.1 invalida", history_id: 0, status: 0, is_binary: false, decoded_chunked: false, req_bytes: 0, resp_bytes: 0, raw_response: "" }
+                send_json(client, std.json.encode(bad))?
+                return "[portal] POST /api/repeater/send bad http"
+            },
+        }
+        if !payload.host.trim().is_empty() {
+            parsed.host = payload.host.trim().clone()
+        }
+        if payload.port > 0 {
+            parsed.port = payload.port
+        }
+        let tout = if payload.timeout_ms == 0 { cfg.upstream_timeout_ms } else { payload.timeout_ms }
+        let req_bytes = std.bytes.of_str(parsed.body)
+        let (resp_bytes, was_chunked) = forward_request_bytes(parsed, req_bytes.view_of(), tout) catch {
+            std.sys.IoError { .. } => {
+                let err_r = RepeaterResult { ok: false, error: "Falha ou timeout ao conectar em ${parsed.host}:${parsed.port}", history_id: 0, status: 0, is_binary: false, decoded_chunked: false, req_bytes: payload.raw_request.len(), resp_bytes: 0, raw_response: "" }
+                send_json(client, std.json.encode(err_r))?
+                return "[portal] repeater io error"
+            },
+            std.Malformed { .. } => {
+                let err_r = RepeaterResult { ok: false, error: "Resposta upstream invalida", history_id: 0, status: 0, is_binary: false, decoded_chunked: false, req_bytes: payload.raw_request.len(), resp_bytes: 0, raw_response: "" }
+                send_json(client, std.json.encode(err_r))?
+                return "[portal] repeater malformed"
+            },
+            _ => {
+                let err_r = RepeaterResult { ok: false, error: "Falha DNS para ${parsed.host}", history_id: 0, status: 0, is_binary: false, decoded_chunked: false, req_bytes: payload.raw_request.len(), resp_bytes: 0, raw_response: "" }
+                send_json(client, std.json.encode(err_r))?
+                return "[portal] repeater dns error"
+            },
+        }
+        let status: u16 = 0
+        if (try parse_response_meta_bytes(resp_bytes.view_of())) is .Ok(meta) {
+            status = meta.status
+        }
+        let is_bin = is_binary_bytes(resp_bytes.view_of())
+        let resp_preview = std.text.from_utf8_lossy(resp_bytes.view_of())
+        let hid = history_mutex.with { h =>
+            h.record_meta(
+                parsed,
+                status,
+                payload.raw_request.len(),
+                resp_bytes.len(),
+                PayloadFlags { is_binary: is_bin, decoded_chunked: was_chunked },
+                payload.raw_request.clone(),
+                resp_preview.clone(),
+            )
+        }
+        flush_history_if_configured(cfg.history_file, history_mutex)
+        let ok_r = RepeaterResult {
+            ok: true,
+            error: "",
+            history_id: hid,
+            status,
+            is_binary: is_bin,
+            decoded_chunked: was_chunked,
+            req_bytes: payload.raw_request.len(),
+            resp_bytes: resp_bytes.len(),
+            raw_response: resp_preview,
+        }
+        send_json(client, std.json.encode(ok_r))?
+        return "[portal] POST /api/repeater/send -> #$hid $status"
+    }
+    if req.method == "GET" && req.origin_path.starts_with("/api/collections") {
+        send_json(client, collections.to_json())?
+        return "[portal] GET /api/collections (${collections.items.len()} items)"
+    }
+    if req.method == "POST" && req.origin_path.starts_with("/api/collections/save") {
+        let body_str = std.text.from_utf8_lossy(raw_body)
+        let payload = std.json.decode<CollectionSavePayload>(body_str) catch {
+            std.json.Bad { .. } => {
+                send_json(client, std.json.encode(CollectionSaveResult { ok: false, message: "JSON invalido", id: 0 }))?
+                return "[portal] collections/save bad json"
+            },
+        }
+        if payload.raw_request.trim().is_empty() {
+            send_json(client, std.json.encode(CollectionSaveResult { ok: false, message: "Requisicao vazia", id: 0 }))?
+            return "[portal] collections/save empty"
+        }
+        let id = collections.add(payload.name, payload.host, payload.port, payload.raw_request)
+        save_collection_file(cfg.collections_file, collections) catch {
+            std.sys.IoError { .. } => {
+                send_json(client, std.json.encode(CollectionSaveResult { ok: true, message: "Salvo em memoria (#$id); falha ao gravar arquivo", id }))?
+                return "[portal] collections/save disk warn #$id"
+            },
+        }
+        let msg = if cfg.collections_file.trim().is_empty() { "Salvo na colecao (#$id)" } else { "Salvo na colecao e em disco (#$id)" }
+        send_json(client, std.json.encode(CollectionSaveResult { ok: true, message: msg, id }))?
+        return "[portal] collections/save #$id"
+    }
+    if req.method == "POST" && req.origin_path.starts_with("/api/collections/delete") {
+        let body_str = std.text.from_utf8_lossy(raw_body)
+        let payload = std.json.decode<CollectionDeletePayload>(body_str) catch {
+            std.json.Bad { .. } => {
+                send_json(client, std.json.encode(ActionResult { ok: false, message: "JSON invalido" }))?
+                return "[portal] collections/delete bad json"
+            },
+        }
+        let removed = collections.remove(payload.id)
+        if removed {
+            save_collection_file(cfg.collections_file, collections) catch {
+                std.sys.IoError { .. } => std.sys.Stdio.eprintln("Aviso: falha ao salvar colecoes."),
+            }
+        }
+        let msg = if removed { "Removido #${payload.id}" } else { "Nao encontrado #${payload.id}" }
+        send_json(client, std.json.encode(ActionResult { ok: removed, message: msg }))?
+        return "[portal] collections/delete #${payload.id} ok=$removed"
     }
     if req.origin_path.starts_with("/api/start-mitmweb") {
         let raw_vf = extract_query_param(req.origin_path, "filter")
@@ -309,23 +503,20 @@ pub fn serve_proxy(
     let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(cfg.port), std.sys.ListenOptions {})?
     defer std.sys.Net.close_quiet(move listener)
     let workers = if cfg.workers == 0 { 1 } else if cfg.workers > 64 { 64 } else { cfg.workers }
+    let initial_history = load_history_file(cfg.history_file)
+    let collections = load_collection_file(cfg.collections_file)
     std.sys.Stdio.write_out("blood_proxy listening on http://127.0.0.1:${cfg.port}\n")?
     std.sys.Stdio.write_out("Portal Guiado: http://127.0.0.1:${cfg.port}/\n")?
-    std.sys.Stdio.write_out("Workers: $workers | Upstream timeout: ${cfg.upstream_timeout_ms}ms | Chunked & binary safe\n")?
+    std.sys.Stdio.write_out("Workers: $workers | Timeout: ${cfg.upstream_timeout_ms}ms | Historico carregado: ${initial_history.len()} | Colecoes: ${collections.items.len()}\n")?
     if cfg.auto_open {
         open_browser_url("http://127.0.0.1:${cfg.port}/") catch {
             std.sys.IoError { .. } => std.sys.Stdio.eprintln("Aviso: nao foi possivel abrir o navegador automaticamente."),
         }
     }
-    let history_mutex = std.sync.Mutex.new(History.new())
+    let history_mutex = std.sync.Mutex.new(move initial_history)
     let ch = std.sync.Channel.new<UpstreamJob>(workers * 4)
     let logs = std.sync.Channel.new<str>(workers * 8)
-    let cfg_copy = ProxyConfig {
-        port: cfg.port,
-        auto_open: cfg.auto_open,
-        upstream_timeout_ms: cfg.upstream_timeout_ms,
-        workers,
-    }
+    let wcfg = WorkerConfig { upstream_timeout_ms: cfg.upstream_timeout_ms }
     let accept_err: Option<std.sys.IoError> = .None
     scope {
         let handles = Vec.new_linear<std.tasks.Task<(), std.tasks.NoError>>()
@@ -335,7 +526,7 @@ pub fn serve_proxy(
                     let job = ch.recv() catch {
                         std.sync.ChannelClosed => break,
                     }
-                    let line = run_upstream_job(move job, history_mutex, cfg_copy) catch {
+                    let line = run_upstream_job(move job, history_mutex, wcfg) catch {
                         std.sys.IoError { .. } => "[io-error] client dropped",
                     }
                     let _ = logs.send(move line)
@@ -344,10 +535,15 @@ pub fn serve_proxy(
             handles.push_linear(move t)
         }
         loop {
+            let drained_any = false
             while logs.try_recv() is .Ok(msg) {
+                drained_any = true
                 std.sys.Stdio.write_out("$msg\n") catch {
                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("log write failed"),
                 }
+            }
+            if drained_any {
+                flush_history_if_configured(cfg.history_file, history_mutex)
             }
             let accepted = try std.sys.Net.accept(listener)
             match accepted {
@@ -366,15 +562,17 @@ pub fn serve_proxy(
                     let parsed = try parse_request_bytes(raw_req_bytes)
                     match parsed {
                         .Err(_) => {
-                            let _ = try std.sys.Net.send(client, http_error_response(400, "Bad Request", "Malformed HTTP/1.1 request"))
+                            std.sys.Net.send(client, http_error_response(400, "Bad Request", "Malformed HTTP/1.1 request")) catch {
+                                std.sys.IoError { .. } => std.sys.Stdio.eprintln("failed sending 400"),
+                            }
                             std.sys.Net.close_quiet(move client)
                             continue
                         },
                         .Ok((req, raw_body)) => {
                             let req_preview = std.text.from_utf8_lossy(raw_req_bytes)
                             let req_is_bin = is_binary_bytes(raw_req_bytes)
-                            if req.method == "GET" && is_dashboard_request(req, cfg_copy.port) {
-                                let line = handle_portal_request(client, req, history_mutex, cfg_copy) catch {
+                            if (req.method == "GET" || req.method == "POST") && is_dashboard_request(req, cfg.port) {
+                                let line = handle_portal_request(client, req, raw_body.view_of(), history_mutex, mut collections, cfg) catch {
                                     std.sys.IoError { .. } => "[io-error] portal client dropped",
                                 }
                                 std.sys.Net.close_quiet(move client)
@@ -384,10 +582,13 @@ pub fn serve_proxy(
                                 continue
                             }
                             if req.method == "CONNECT" {
-                                let msg = "CONNECT tunneling (HTTPS MITM) is intentionally disabled in blood_proxy. Use mitmweb via the portal on http://127.0.0.1:${cfg_copy.port}/."
+                                let msg = "CONNECT tunneling (HTTPS MITM) is intentionally disabled in blood_proxy. Use mitmweb via the portal on http://127.0.0.1:${cfg.port}/."
                                 let resp = http_error_response(501, "Not Implemented", msg)
                                 let id = history_mutex.with { h => h.record(req, 501, req_preview, resp) }
-                                let _ = try std.sys.Net.send(client, resp)
+                                flush_history_if_configured(cfg.history_file, history_mutex)
+                                std.sys.Net.send(client, resp) catch {
+                                    std.sys.IoError { .. } => std.sys.Stdio.eprintln("failed sending 501"),
+                                }
                                 std.sys.Net.close_quiet(move client)
                                 std.sys.Stdio.write_out("#$id 501 CONNECT ${req.host}:${req.port} (disabled)\n") catch {
                                     std.sys.IoError { .. } => std.sys.Stdio.eprintln("log write failed"),
@@ -432,6 +633,7 @@ pub fn serve_proxy(
         }
         logs.close()
     }
+    flush_history_if_configured(cfg.history_file, history_mutex)
     ch.close_drain { move job => close_job(move job) }
     logs.release()
     let _ = std.sync.Mutex.into_inner(move history_mutex)

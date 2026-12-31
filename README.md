@@ -42,7 +42,9 @@ O **`blood_proxy`** é uma ferramenta local de depuração de tráfego HTTP/1.1 
 | **Filtro automático** | Filtra por host, método, status (`2xx`/`3xx`/`4xx`/`5xx`/código) e substring de URL — e gera a expressão equivalente para `mitmweb` (ex.: `~d example.com ~m GET ~c 300-399 ~u /api`). |
 | **Histórico & exportação** | Visualizador no portal com Request/Response completos, além de `/history` (texto) e `/history.json` (JSON estruturado). |
 | **Launcher de `.exe`** | Inicia qualquer aplicativo `.exe` com variáveis de proxy e CA configuradas apenas no processo filho (e perfil isolado para navegadores Chromium). |
-| **Repeater & Decoder** | Reenvia requisições HTTP/1.1 salvas em arquivo (com override opcional de `host:port`) e converte Base64, Hex e URL no portal ou CLI. |
+| **Repeater & Coleções** | Botão "Repeater" nas linhas do histórico, edição/reenvio direto no portal (`POST /api/repeater/send`) e coleções salvas em JSON (`--collections-file`). |
+| **Comparer (Diff) & `curl`** | Diff LCS visual entre duas respostas (`Diff A` / `Diff B`), exportação `curl.exe` e persistência opcional do histórico em JSONL (`--history-file`). |
+| **Decoder** | Converte Base64, Hex e URL no portal ou CLI. |
 
 <a id="arquitetura"></a>
 ## Arquitetura
@@ -133,9 +135,10 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | Comando | Descrição |
 | :--- | :--- |
 | `blood_proxy` | Sobe o portal em `http://127.0.0.1:8080/` e abre no navegador. |
-| `blood_proxy proxy [porta] [--no-open]` | Inicia o proxy/portal na porta informada. |
+| `blood_proxy proxy [porta] [--no-open] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]` | Inicia o proxy/portal concorrente com timeout e persistência opcionais. |
 | `blood_proxy app <app.exe> [porta] [args]` | Inicia um `.exe` configurado para usar o proxy. |
-| `blood_proxy repeater <arquivo> [host:port]` | Reenvia uma requisição HTTP/1.1 salva. |
+| `blood_proxy repeater <arquivo> [host:port] [--timeout-ms N]` | Reenvia uma requisição HTTP/1.1 salva. |
+| `blood_proxy curl <arquivo>` | Converte uma requisição HTTP/1.1 salva em comando `curl.exe`. |
 | `blood_proxy inspect <arquivo>` | Faz o parse e exibe headers e versão reescrita. |
 | `blood_proxy decode <op> <texto>` | `base64-enc`, `base64-dec`, `hex-enc`, `hex-dec`, `url-enc`, `url-dec`. |
 | `blood_proxy help` | Exibe a ajuda rápida. |
@@ -163,6 +166,7 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | `http_msg.blood` | Parser/serializador HTTP/1.1 e reescrita para *origin-form* |
 | `history.blood` | Histórico em memória, filtros combinados, gerador `mitmweb` e JSON |
 | `decoder.blood` | Codecs Base64, Hex e URL |
+| `workbench.blood` | Exportação `curl`, Comparer (diff LCS), coleções JSON e persistência JSONL |
 | `portal-actions.ps1` | Despachante chamado pelo portal via argumentos explícitos |
 | `start-mitmweb.ps1` | Inicializador do `mitmweb` com suporte a `-ViewFilter` |
 | `start-chrome-proxy.ps1` | Inicializador do Chrome em perfil temporário isolado |

@@ -1,0 +1,444 @@
+/// Phase 3 workbench utilities: curl export, line diff (Comparer),
+/// Repeater saved collections (JSON), and history persistence (JSONL).
+namespace blood_proxy
+
+/// A single diff line emitted by the Comparer (`kind` is "same", "add", or "del").
+@derive(std.Json)
+pub struct DiffLine {
+    pub kind: str
+    pub text: str
+}
+
+/// JSON response for `GET /api/diff`.
+@derive(std.Json)
+pub struct DiffResult {
+    pub ok: bool
+    pub message: str
+    pub left_id: u64
+    pub right_id: u64
+    pub same_count: u64
+    pub add_count: u64
+    pub del_count: u64
+    pub lines: Vec<DiffLine>
+}
+
+/// JSON response for `GET /api/curl`.
+@derive(std.Json)
+pub struct CurlResult {
+    pub ok: bool
+    pub command: str
+    pub message: str
+}
+
+/// JSON request payload for `POST /api/repeater/send`.
+@derive(std.Json)
+pub struct RepeaterPayload {
+    pub host: str
+    pub port: u16
+    pub timeout_ms: u64
+    pub raw_request: str
+}
+
+/// JSON response for `POST /api/repeater/send`.
+@derive(std.Json)
+pub struct RepeaterResult {
+    pub ok: bool
+    pub error: str
+    pub history_id: u64
+    pub status: u16
+    pub is_binary: bool
+    pub decoded_chunked: bool
+    pub req_bytes: u64
+    pub resp_bytes: u64
+    pub raw_response: str
+}
+
+/// A saved request inside the Repeater collection store.
+@derive(std.Json)
+pub struct SavedRequest {
+    pub id: u64
+    pub name: str
+    pub host: str
+    pub port: u16
+    pub raw_request: str
+}
+
+/// JSON request payload for `POST /api/collections/save`.
+@derive(std.Json)
+pub struct CollectionSavePayload {
+    pub name: str
+    pub host: str
+    pub port: u16
+    pub raw_request: str
+}
+
+/// JSON request payload for `POST /api/collections/delete`.
+@derive(std.Json)
+pub struct CollectionDeletePayload {
+    pub id: u64
+}
+
+/// JSON response for `POST /api/collections/save`.
+@derive(std.Json)
+pub struct CollectionSaveResult {
+    pub ok: bool
+    pub message: str
+    pub id: u64
+}
+
+/// In-memory collection of saved Repeater requests.
+pub struct CollectionStore {
+    pub items: Vec<SavedRequest>
+    pub next_id: u64
+}
+
+pub fn CollectionStore.new() -> CollectionStore {
+    CollectionStore {
+        items: [],
+        next_id: 1,
+    }
+}
+
+pub fn CollectionStore.add(
+    mut s: CollectionStore,
+    name: str,
+    host: str,
+    port: u16,
+    raw_request: str,
+) -> u64 {
+    let id = s.next_id
+    s.next_id += 1
+    let label = if name.trim().is_empty() { "Request #$id" } else { name.trim().clone() }
+    s.items.push(SavedRequest {
+        id,
+        name: label,
+        host: host.trim().clone(),
+        port,
+        raw_request: raw_request.clone(),
+    })
+    id
+}
+
+pub fn CollectionStore.remove(mut s: CollectionStore, target_id: u64) -> bool {
+    let kept: Vec<SavedRequest> = []
+    let removed = false
+    for item in s.items {
+        if item.id == target_id {
+            removed = true
+            continue
+        }
+        kept.push(item.clone())
+    }
+    s.items = kept
+    removed
+}
+
+pub fn CollectionStore.to_json(s: CollectionStore) -> str {
+    std.json.encode(s.items)
+}
+
+pub fn CollectionStore.from_json(raw: str) -> CollectionStore fails { std.json.Bad } {
+    let items: Vec<SavedRequest> = std.json.decode(raw)?
+    let max_id: u64 = 0
+    for item in items {
+        if item.id > max_id {
+            max_id = item.id
+        }
+    }
+    CollectionStore {
+        items,
+        next_id: max_id + 1,
+    }
+}
+
+/// Loads a collection store from a JSON file if it exists; returns empty store otherwise.
+pub fn load_collection_file(path: str) -> CollectionStore needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return CollectionStore.new()
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return CollectionStore.new(),
+    }
+    if !exists {
+        return CollectionStore.new()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return CollectionStore.new(),
+        std.Malformed { .. } => return CollectionStore.new(),
+    }
+    CollectionStore.from_json(text) catch {
+        std.json.Bad { .. } => CollectionStore.new(),
+    }
+}
+
+/// Atomically persists the collection store as JSON.
+pub fn save_collection_file(path: str, s: CollectionStore) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.trim().is_empty() {
+        return
+    }
+    let json = s.to_json()
+    let bytes = std.bytes.of_str(json)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Serializes the full history as JSONL (one JSON object per line).
+pub fn history_to_jsonl(h: History) -> str {
+    let out = ""
+    for e in h.entries {
+        out.push(std.json.encode(e))
+        out.push("\n")
+    }
+    out
+}
+
+/// Restores a `History` from JSONL text (skips blank or invalid lines cleanly).
+pub fn history_from_jsonl(raw: str) -> History {
+    let entries: Vec<TrafficEntry> = []
+    let max_id: u64 = 0
+    for line in raw.lines() {
+        let trimmed = line.trim()
+        if trimmed.is_empty() {
+            continue
+        }
+        let decoded = std.json.decode<TrafficEntry>(trimmed) catch {
+            std.json.Bad { .. } => continue,
+        }
+        if decoded.id > max_id {
+            max_id = decoded.id
+        }
+        entries.push(move decoded)
+    }
+    History {
+        entries,
+        next_id: max_id + 1,
+    }
+}
+
+/// Loads JSONL history from disk if configured and present.
+pub fn load_history_file(path: str) -> History needs { std.sys.Fs } {
+    if path.trim().is_empty() {
+        return History.new()
+    }
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => return History.new(),
+    }
+    if !exists {
+        return History.new()
+    }
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return History.new(),
+        std.Malformed { .. } => return History.new(),
+    }
+    history_from_jsonl(text)
+}
+
+/// Atomically persists the current history to JSONL.
+pub fn save_history_file(path: str, h: History) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if path.trim().is_empty() {
+        return
+    }
+    let text = history_to_jsonl(h)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(path, bytes.view_of())?
+}
+
+/// Escapes backslashes and double quotes for safe inclusion in a double-quoted argument.
+priv fn escape_dq(s: str) -> str {
+    let out = s.replace("\\", "\\\\")
+    out.replace("\"", "\\\"")
+}
+
+/// Exports a parsed HTTP/1.1 request as a `curl.exe` command string.
+pub fn to_curl_command(req: HttpRequest) -> str {
+    let cmd = "curl.exe -i -X ${req.method}"
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Proxy-Connection") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Content-Length") {
+            continue
+        }
+        let name = escape_dq(h.name)
+        let value = escape_dq(h.value)
+        cmd.push(" -H \"$name: $value\"")
+    }
+    if !req.body.is_empty() {
+        let body = escape_dq(req.body)
+        cmd.push(" --data-raw \"$body\"")
+    }
+    let url = if req.port == 80 {
+        "http://${req.host}${req.origin_path}"
+    } else {
+        "http://${req.host}:${req.port}${req.origin_path}"
+    }
+    cmd.push(" \"${escape_dq(url)}\"")
+    cmd
+}
+
+/// Computes a line-by-line diff between two texts using LCS (bounded to 120 lines per side
+/// for fast, predictable memory use; falls back to positional comparison beyond the bound).
+pub fn diff_lines(left: str, right: str) -> Vec<DiffLine> {
+    let a = left.split("\n")
+    let b = right.split("\n")
+    let m = a.len()
+    let n = b.len()
+    let lines: Vec<DiffLine> = []
+
+    if m > 120 || n > 120 {
+        let max_len = if m > n { m } else { n }
+        for i in 0..max_len {
+            if i < m && i < n {
+                let la = a[i].replace("\r", "")
+                let lb = b[i].replace("\r", "")
+                if la == lb {
+                    lines.push(DiffLine { kind: "same", text: la })
+                } else {
+                    lines.push(DiffLine { kind: "del", text: la })
+                    lines.push(DiffLine { kind: "add", text: lb })
+                }
+            } else if i < m {
+                lines.push(DiffLine { kind: "del", text: a[i].replace("\r", "") })
+            } else {
+                lines.push(DiffLine { kind: "add", text: b[i].replace("\r", "") })
+            }
+        }
+        return lines
+    }
+
+    // Build (m + 1) x (n + 1) LCS table bottom-up in a flat Vec<u64>.
+    let cols = n + 1
+    let dp = Vec.filled((m + 1) * cols, 0u64)
+    let r = m
+    while r > 0 {
+        r -= 1
+        let la = a[r].replace("\r", "")
+        let c = n
+        while c > 0 {
+            c -= 1
+            let lb = b[c].replace("\r", "")
+            let idx = r * cols + c
+            if la == lb {
+                dp[idx] = dp[(r + 1) * cols + (c + 1)] + 1
+            } else {
+                let down = dp[(r + 1) * cols + c]
+                let right_v = dp[r * cols + (c + 1)]
+                dp[idx] = if down >= right_v { down } else { right_v }
+            }
+        }
+    }
+
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < m || j < n {
+        if i < m && j < n {
+            let la = a[i].replace("\r", "")
+            let lb = b[j].replace("\r", "")
+            if la == lb {
+                lines.push(DiffLine { kind: "same", text: la })
+                i += 1
+                j += 1
+            } else if dp[(i + 1) * cols + j] >= dp[i * cols + (j + 1)] {
+                lines.push(DiffLine { kind: "del", text: la })
+                i += 1
+            } else {
+                lines.push(DiffLine { kind: "add", text: lb })
+                j += 1
+            }
+        } else if i < m {
+            lines.push(DiffLine { kind: "del", text: a[i].replace("\r", "") })
+            i += 1
+        } else {
+            lines.push(DiffLine { kind: "add", text: b[j].replace("\r", "") })
+            j += 1
+        }
+    }
+    lines
+}
+
+/// Builds a `DiffResult` summary between two `TrafficEntry` responses.
+pub fn build_diff_result(left: TrafficEntry, right: TrafficEntry) -> DiffResult {
+    let lines = diff_lines(left.raw_response, right.raw_response)
+    let same_count: u64 = 0
+    let add_count: u64 = 0
+    let del_count: u64 = 0
+    for ln in lines {
+        if ln.kind == "same" {
+            same_count += 1
+        } else if ln.kind == "add" {
+            add_count += 1
+        } else {
+            del_count += 1
+        }
+    }
+    DiffResult {
+        ok: true,
+        message: "ok",
+        left_id: left.id,
+        right_id: right.id,
+        same_count,
+        add_count,
+        del_count,
+        lines,
+    }
+}
+
+test "to_curl_command formats headers and body" {
+    let raw = "POST http://example.com:8080/api/items HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nContent-Type: application/json\r\nContent-Length: 14\r\n\r\n{\"name\":\"joe\"}"
+    let req = parse_request(raw)?
+    let cmd = to_curl_command(req)
+    assert cmd.starts_with("curl.exe -i -X POST ")
+    assert !cmd.contains("Proxy-Connection")
+    assert !cmd.contains("Content-Length")
+    assert cmd.contains("-H \"Content-Type: application/json\"")
+    assert cmd.contains("--data-raw \"{\\\"name\\\":\\\"joe\\\"}\"")
+    assert cmd.ends_with("\"http://example.com:8080/api/items\"")
+}
+
+test "diff_lines computes LCS additions and deletions" {
+    let left = "HTTP/1.1 200 OK\nContent-Length: 5\n\nhello"
+    let right = "HTTP/1.1 200 OK\nContent-Length: 6\nX-New: 1\n\nhello!"
+    let lines = diff_lines(left, right)
+    let same: u64 = 0
+    let add: u64 = 0
+    let del: u64 = 0
+    for l in lines {
+        if l.kind == "same" {
+            same += 1
+        } else if l.kind == "add" {
+            add += 1
+        } else if l.kind == "del" {
+            del += 1
+        }
+    }
+    assert same == 2
+    assert del == 2
+    assert add == 3
+}
+
+test "collection store add remove and json roundtrip" {
+    let s = CollectionStore.new()
+    let id1 = s.add("Ping", "127.0.0.1", 8080, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n")
+    let id2 = s.add("Health", "example.com", 80, "GET /health HTTP/1.1\r\nHost: example.com\r\n\r\n")
+    assert id1 == 1
+    assert id2 == 2
+    let json = s.to_json()
+    let loaded = CollectionStore.from_json(json)?
+    assert loaded.items.len() == 2
+    assert loaded.next_id == 3
+    assert loaded.remove(1)
+    assert !loaded.remove(99)
+    assert loaded.items.len() == 1
+    assert loaded.items[0].name == "Health"
+}
+
+test "history jsonl roundtrip preserves flags and next_id" {
+    let h = History.new()
+    let r = parse_request("GET http://example.com/data HTTP/1.1\r\nHost: example.com\r\n\r\n")?
+    let _ = h.record_meta(r, 200, 70, 120, PayloadFlags { is_binary: false, decoded_chunked: true }, "req", "resp")
+    let text = history_to_jsonl(h)
+    let restored = history_from_jsonl(text)
+    assert restored.len() == 1
+    assert restored.next_id == 2
+    assert restored.entries[0].decoded_chunked
+    assert restored.entries[0].host == "example.com"
+}

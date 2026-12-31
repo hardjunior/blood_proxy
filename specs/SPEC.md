@@ -1,6 +1,6 @@
 # Especificação Técnica — `blood_proxy`
 
-- **Versão do spec:** `1.1` (Fase 2)
+- **Versão do spec:** `1.2` (Fase 3)
 - **Escopo:** proxy HTTP/1.1 local, portal web guiado, filtros combinados, `repeater`, `decoder` e orquestração opcional de `mitmweb` no Windows.
 
 ## 1. Requisitos funcionais
@@ -26,7 +26,13 @@
 
 | Endpoint | Resposta | Campos / Comportamento |
 | :--- | :--- | :--- |
-| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, chrome_installed, captured_count, mitm_script_ready, upstream_timeout_ms, workers }` |
+| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, chrome_installed, captured_count, mitm_script_ready, upstream_timeout_ms, workers, history_persistent, collections_persistent }` |
+| `GET /api/curl` | `200 application/json` | Query: `id`. Exporta a requisição `#id` como comando `curl.exe`. Retorna `{ ok, command, message }`. |
+| `GET /api/diff` | `200 application/json` | Query: `left`, `right`. Diff LCS linha a linha das respostas. Retorna `{ ok, message, left_id, right_id, same_count, add_count, del_count, lines }`. |
+| `POST /api/repeater/send` | `200 application/json` | JSON: `{ host, port, timeout_ms, raw_request }`. Encaminha ao upstream, registra no histórico e retorna `{ ok, error, history_id, status, is_binary, decoded_chunked, req_bytes, resp_bytes, raw_response }`. |
+| `GET /api/collections` | `200 application/json` | Retorna array JSON de `SavedRequest`. |
+| `POST /api/collections/save` | `200 application/json` | JSON: `{ name, host, port, raw_request }`. Salva em memória e em disco (`--collections-file`). |
+| `POST /api/collections/delete` | `200 application/json` | JSON: `{ id }`. Remove a requisição salva e atualiza o arquivo. |
 | `GET /api/start-mitmweb` | `200 application/json` | Query: `filter` ou `host`, `method`, `status`, `q`. Inicia `start-mitmweb.ps1` com filtro aplicado. Retorna `{ ok, message }`. |
 | `GET /api/open-chrome` | `200 application/json` | Query: `url`, `port`. Abre Chrome isolado apontando para `127.0.0.1:<port>`. Retorna `{ ok, message }`. |
 | `GET /api/launch-app` | `200 application/json` | Query: `exe`, `port`, `args`. Valida extensão `.exe` e existência antes de executar. Retorna `{ ok, message }`. |
@@ -66,9 +72,10 @@
 | Comando | Contrato |
 | :--- | :--- |
 | `blood_proxy` | Equivalente a `blood_proxy proxy 8080`. |
-| `blood_proxy proxy [porta] [--no-open] [--timeout-ms N] [--workers N]` | `porta` em `1..65535`; `workers` em `1..64`; código `2` em argumento inválido. |
+| `blood_proxy proxy [porta] [--no-open] [--timeout-ms N] [--workers N] [--history-file PATH] [--collections-file PATH]` | `porta` em `1..65535`; `workers` em `1..64`; persistência atômica opcional; código `2` em argumento inválido. |
 | `blood_proxy app <app.exe> [porta] [args]` | Exige extensão `.exe` e arquivo existente; código `2` em validação, `1` em falha de execução. |
 | `blood_proxy repeater <arquivo> [host:port] [--timeout-ms N]` | Lê arquivo HTTP/1.1 (binário-safe), aplica override opcional de destino e imprime resposta upstream. |
+| `blood_proxy curl <arquivo>` | Converte um arquivo HTTP/1.1 salvo em comando `curl.exe`. |
 | `blood_proxy inspect <arquivo>` | Imprime metadados, headers, `Content-Length` (se existir) e forma reescrita. |
 | `blood_proxy decode <op> <texto>` | `base64-enc`, `base64-dec`, `hex-enc`, `hex-dec`, `url-enc`, `url-dec`. |
 | `blood_proxy help` | Exibe ajuda e retorna código `0`. |

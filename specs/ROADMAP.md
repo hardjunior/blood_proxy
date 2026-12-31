@@ -15,12 +15,12 @@
 - [x] Atendimento concorrente de múltiplos clientes (`std.tasks` / structured concurrency)
 - [x] Timeout configurável para conexões upstream lentas
 
-## Fase 3 — Produtividade & Persistência
-- [ ] Coleções salvas do `repeater` em disco (JSON)
-- [ ] Botão "Enviar para Repeater" e "Reenviar" direto no portal web
-- [ ] Persistência opcional do histórico em JSONL ou SQLite (`bsqlite`)
-- [ ] Diff visual entre duas respostas capturadas (*Comparer*)
-- [ ] Exportação de requisição em formato `curl`
+## Fase 3 — Produtividade & Persistência (concluída)
+- [x] Coleções salvas do `repeater` em disco (JSON)
+- [x] Botão "Enviar para Repeater" e "Reenviar" direto no portal web
+- [x] Persistência opcional do histórico em JSONL (`--history-file`)
+- [x] Diff visual entre duas respostas capturadas (*Comparer*)
+- [x] Exportação de requisição em formato `curl`
 
 ## Fase 4 — Automação, CI e Distribuição
 - [ ] Workflow de GitHub Actions executando `blood check`, `blood test --engine vm` e `blood lint`
