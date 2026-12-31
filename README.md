@@ -18,6 +18,7 @@
   <a href="#inicio-rapido">Início rápido</a> &middot;
   <a href="#https-e-aplicativos">HTTPS e apps</a> &middot;
   <a href="#cli">CLI</a> &middot;
+  <a href="#documentacao">Docs &amp; Spec</a> &middot;
   <a href="#estrutura">Estrutura</a> &middot;
   <a href="#seguranca">Segurança</a>
 </p>
@@ -62,12 +63,13 @@ flowchart LR
 ### 1. Compilar e testar
 
 ```powershell
-# Checagem estática, testes na VM (não exige LLVM) e lint
+# Pipeline completo: audit -> scripts -> check -> test -> lint -> build -> smoke
+.\orchestrator.ps1
+
+# Ou individualmente (check/test não exigem LLVM)
 blood check
 blood test --engine vm
 blood lint
-
-# Gerar o executável nativo no Windows
 blood build -o blood_proxy.exe
 ```
 
@@ -138,6 +140,17 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | `blood_proxy decode <op> <texto>` | `base64-enc`, `base64-dec`, `hex-enc`, `hex-dec`, `url-enc`, `url-dec`. |
 | `blood_proxy help` | Exibe a ajuda rápida. |
 
+<a id="documentacao"></a>
+## Documentação, especificação e evolução
+
+| Documento | Conteúdo |
+| :--- | :--- |
+| **[`orchestrator.ps1`](orchestrator.ps1)** | Orquestrador do ciclo de vida (`status`, `audit`, `scripts`, `check`, `test`, `lint`, `build`, `smoke`, `pipeline`). |
+| **[`docs/architecture.md`](docs/architecture.md)** | Arquitetura de módulos, decisões de design e fluxo de requisições. |
+| **[`docs/development.md`](docs/development.md)** | Guia de desenvolvimento, variáveis de ambiente e convenções Blood. |
+| **[`specs/SPEC.md`](specs/SPEC.md)** | Especificação funcional/não funcional, contratos `/api/*`, schema JSON e invariantes. |
+| **[`specs/ROADMAP.md`](specs/ROADMAP.md)** | Plano de evolução em fases. |
+
 <a id="estrutura"></a>
 ## Estrutura do projeto
 
@@ -154,6 +167,9 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 | `start-mitmweb.ps1` | Inicializador do `mitmweb` com suporte a `-ViewFilter` |
 | `start-chrome-proxy.ps1` | Inicializador do Chrome em perfil temporário isolado |
 | `launch-app-proxy.ps1` | Inicializador de `.exe` com variáveis de proxy e CA |
+| `orchestrator.ps1` | Pipeline unificado de auditoria, checagem, build e smoke test |
+| `docs/` | Arquitetura e guia de desenvolvimento |
+| `specs/` | Especificação técnica (`SPEC.md`) e roadmap (`ROADMAP.md`) |
 | `assets/banner.png` | Banner do repositório |
 
 <a id="seguranca"></a>
