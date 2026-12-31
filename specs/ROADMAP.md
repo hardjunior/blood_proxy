@@ -22,8 +22,8 @@
 - [x] Diff visual entre duas respostas capturadas (*Comparer*)
 - [x] Exportação de requisição em formato `curl`
 
-## Fase 4 — Automação, CI e Distribuição
-- [ ] Workflow de GitHub Actions executando `blood check`, `blood test --engine vm` e `blood lint`
-- [ ] Auditoria automatizada de scripts PowerShell (PSScriptAnalyzer)
-- [ ] Empacotamento de release Windows (`blood_proxy.exe` + scripts + `README.md`)
-- [ ] Testes de integração ponta a ponta com servidor HTTP mock determinístico
+## Fase 4 — Automação, CI e Distribuição (concluída)
+- [x] Workflow de GitHub Actions executando `blood check`, `blood test --engine vm` e `blood lint`
+- [x] Auditoria automatizada de scripts PowerShell (PSScriptAnalyzer)
+- [x] Empacotamento de release Windows (`blood_proxy.exe` + scripts + `README.md`)
+- [x] Testes de integração ponta a ponta com servidor HTTP mock determinístico

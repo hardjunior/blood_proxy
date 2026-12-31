@@ -9,4 +9,5 @@
 *.cer
 *.pem
 *.log
+dist/
 /blood_proxy

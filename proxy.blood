@@ -255,8 +255,10 @@ priv fn handle_portal_request(
             captured,
             cfg.upstream_timeout_ms,
             cfg.workers,
-            !cfg.history_file.trim().is_empty(),
-            !cfg.collections_file.trim().is_empty(),
+            PersistenceStatus {
+                history_persistent: !cfg.history_file.trim().is_empty(),
+                collections_persistent: !cfg.collections_file.trim().is_empty(),
+            },
         )
         send_json(client, std.json.encode(st))?
         return "[portal] GET /api/status"

@@ -128,14 +128,20 @@ priv fn detect_mitmweb() -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Proces
     found.elapsed_ms >= 0
 }
 
+/// Persistence flags reported by `collect_portal_status`.
+@derive(Copy)
+pub struct PersistenceStatus {
+    pub history_persistent: bool
+    pub collections_persistent: bool
+}
+
 /// Checks local installation status for the guided setup wizard.
 pub fn collect_portal_status(
     listen_port: u16,
     captured_count: u64,
     upstream_timeout_ms: u64,
     workers: u64,
-    history_persistent: bool,
-    collections_persistent: bool,
+    persistence: PersistenceStatus,
 ) -> PortalStatus needs { std.sys.Fs, std.sys.Env, std.sys.Process } {
     let mitmweb_ok = detect_mitmweb()
     let chrome_ok = std.sys.Fs.exists("C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe") catch {
@@ -163,8 +169,8 @@ pub fn collect_portal_status(
         mitm_script_ready: script_ok,
         upstream_timeout_ms,
         workers,
-        history_persistent,
-        collections_persistent,
+        history_persistent: persistence.history_persistent,
+        collections_persistent: persistence.collections_persistent,
     }
 }
 

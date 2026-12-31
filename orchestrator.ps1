@@ -14,7 +14,7 @@
 #>
 [CmdletBinding()]
 param(
-    [ValidateSet("pipeline", "status", "audit", "scripts", "check", "test", "lint", "build", "smoke")]
+    [ValidateSet("pipeline", "full", "status", "audit", "scripts", "analyze", "check", "test", "lint", "build", "smoke", "integration", "package")]
     [string]$Stage = "pipeline",
     [int]$SmokePort = 18080,
     [string]$OutputExe = "blood_proxy.exe"
@@ -89,7 +89,7 @@ function Run-StageAudit {
 
 function Run-StageScripts {
     Write-Section "PowerShell Syntax Validation"
-    $scripts = @(Get-ChildItem -Filter "*.ps1" -File)
+    $scripts = @(Get-ChildItem -Recurse -Filter "*.ps1" -File | Where-Object { $_.FullName -notmatch '\\dist\\' })
     $totalErrors = 0
     foreach ($s in $scripts) {
         $errs = $null
@@ -104,6 +104,39 @@ function Run-StageScripts {
     if ($totalErrors -gt 0) {
         throw "PowerShell syntax check failed ($totalErrors errors)."
     }
+}
+
+function Run-StageAnalyze {
+    Write-Section "PowerShell Static Analysis (PSScriptAnalyzer)"
+    if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+        Write-Host "  [skip] PSScriptAnalyzer not installed locally (install with: Install-Module PSScriptAnalyzer -Scope CurrentUser)"
+        return
+    }
+    Import-Module PSScriptAnalyzer -ErrorAction Stop
+    $scripts = @(Get-ChildItem -Recurse -Filter "*.ps1" -File | Where-Object { $_.FullName -notmatch '\\dist\\' })
+    $findings = @()
+    foreach ($s in $scripts) {
+        $findings += Invoke-ScriptAnalyzer -Path $s.FullName -Severity Error
+    }
+    if ($findings.Count -gt 0) {
+        $findings | Format-Table ScriptName, Line, RuleName, Message -AutoSize
+        throw "PSScriptAnalyzer reported $($findings.Count) error(s)."
+    }
+    Write-Host "  [ok] Analyzed $($scripts.Count) PowerShell scripts: 0 errors."
+}
+
+function Run-StageIntegration {
+    Write-Section "End-to-End Integration Tests (tests/integration.ps1)"
+    $script = Join-Path $RepoRoot "tests\integration.ps1"
+    & pwsh -NoProfile -File $script -ExePath $OutputExe
+    if ($LASTEXITCODE -ne 0) { throw "Integration tests failed (exit $LASTEXITCODE)" }
+}
+
+function Run-StagePackage {
+    Write-Section "Windows Release Packaging (package-release.ps1)"
+    $script = Join-Path $RepoRoot "package-release.ps1"
+    & pwsh -NoProfile -File $script -ExePath $OutputExe
+    if ($LASTEXITCODE -ne 0) { throw "Release packaging failed (exit $LASTEXITCODE)" }
 }
 
 function Run-StageCheck {
@@ -195,12 +228,15 @@ try {
     switch ($Stage) {
         "status"   { Invoke-Step "status"   { Run-StageStatus } }
         "audit"    { Invoke-Step "audit"    { Run-StageAudit } }
-        "scripts"  { Invoke-Step "scripts"  { Run-StageScripts } }
-        "check"    { Invoke-Step "check"    { Run-StageCheck } }
-        "test"     { Invoke-Step "test"     { Run-StageTest } }
-        "lint"     { Invoke-Step "lint"     { Run-StageLint } }
-        "build"    { Invoke-Step "build"    { Run-StageBuild } }
-        "smoke"    { Invoke-Step "smoke"    { Run-StageSmoke } }
+        "scripts"     { Invoke-Step "scripts"     { Run-StageScripts } }
+        "analyze"     { Invoke-Step "analyze"     { Run-StageAnalyze } }
+        "check"       { Invoke-Step "check"       { Run-StageCheck } }
+        "test"        { Invoke-Step "test"        { Run-StageTest } }
+        "lint"        { Invoke-Step "lint"        { Run-StageLint } }
+        "build"       { Invoke-Step "build"       { Run-StageBuild } }
+        "smoke"       { Invoke-Step "smoke"       { Run-StageSmoke } }
+        "integration" { Invoke-Step "integration" { Run-StageIntegration } }
+        "package"     { Invoke-Step "package"     { Run-StagePackage } }
         "pipeline" {
             Invoke-Step "audit"   { Run-StageAudit }
             Invoke-Step "scripts" { Run-StageScripts }
@@ -209,6 +245,18 @@ try {
             Invoke-Step "lint"    { Run-StageLint }
             Invoke-Step "build"   { Run-StageBuild }
             Invoke-Step "smoke"   { Run-StageSmoke }
+        }
+        "full" {
+            Invoke-Step "audit"       { Run-StageAudit }
+            Invoke-Step "scripts"     { Run-StageScripts }
+            Invoke-Step "analyze"     { Run-StageAnalyze }
+            Invoke-Step "check"       { Run-StageCheck }
+            Invoke-Step "test"        { Run-StageTest }
+            Invoke-Step "lint"        { Run-StageLint }
+            Invoke-Step "build"       { Run-StageBuild }
+            Invoke-Step "smoke"       { Run-StageSmoke }
+            Invoke-Step "integration" { Run-StageIntegration }
+            Invoke-Step "package"     { Run-StagePackage }
         }
     }
 } finally {

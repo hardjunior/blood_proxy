@@ -73,7 +73,7 @@ pub struct CollectionSavePayload {
 }
 
 /// JSON request payload for `POST /api/collections/delete`.
-@derive(std.Json)
+@derive(Copy, std.Json)
 pub struct CollectionDeletePayload {
     pub id: u64
 }

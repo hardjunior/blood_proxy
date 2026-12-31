@@ -65,7 +65,10 @@ flowchart LR
 ### 1. Compilar e testar
 
 ```powershell
-# Pipeline completo: audit -> scripts -> check -> test -> lint -> build -> smoke
+# Pipeline completo (inclui PSScriptAnalyzer, integração E2E e ZIP de release)
+.\orchestrator.ps1 -Stage full
+
+# Pipeline rápido
 .\orchestrator.ps1
 
 # Ou individualmente (check/test não exigem LLVM)
@@ -148,7 +151,10 @@ As variáveis injetadas apenas no processo filho são: `HTTP_PROXY`, `HTTPS_PROX
 
 | Documento | Conteúdo |
 | :--- | :--- |
-| **[`orchestrator.ps1`](orchestrator.ps1)** | Orquestrador do ciclo de vida (`status`, `audit`, `scripts`, `check`, `test`, `lint`, `build`, `smoke`, `pipeline`). |
+| **[`orchestrator.ps1`](orchestrator.ps1)** | Orquestrador do ciclo de vida (`status`, `audit`, `scripts`, `analyze`, `check`, `test`, `lint`, `build`, `smoke`, `integration`, `package`, `pipeline`, `full`). |
+| **[`tests/integration.ps1`](tests/integration.ps1)** | Suíte de integração ponta a ponta com servidor HTTP mock determinístico (18 asserções). |
+| **[`package-release.ps1`](package-release.ps1)** | Gera `dist/blood_proxy-<versão>-windows-x86_64.zip` e `SHA256SUMS.txt`. |
+| **[`.github/workflows/ci.yml`](.github/workflows/ci.yml)** | CI no GitHub Actions (`blood check`/`test`/`lint` + auditoria PowerShell/PSScriptAnalyzer). |
 | **[`docs/architecture.md`](docs/architecture.md)** | Arquitetura de módulos, decisões de design e fluxo de requisições. |
 | **[`docs/development.md`](docs/development.md)** | Guia de desenvolvimento, variáveis de ambiente e convenções Blood. |
 | **[`specs/SPEC.md`](specs/SPEC.md)** | Especificação funcional/não funcional, contratos `/api/*`, schema JSON e invariantes. |

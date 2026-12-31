@@ -1,0 +1,70 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+    branches: ["main"]
+
+jobs:
+  blood-quality:
+    name: Blood check, test & lint
+    runs-on: ubuntu-latest
+    env:
+      BLOOD_VERSION: "0.0.28"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Blood ${{ env.BLOOD_VERSION }}
+        run: |
+          set -euo pipefail
+          archive="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          base="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${base}/${archive}" -o "${tmp}/${archive}"
+          curl -fsSL "${base}/SHA256SUMS.txt" -o "${tmp}/SHA256SUMS.txt"
+          (
+            cd "${tmp}"
+            grep "  ${archive}\$" SHA256SUMS.txt > archive.sha256
+            sha256sum -c archive.sha256
+          )
+          mkdir -p "$HOME/.local/blood"
+          tar -xzf "${tmp}/${archive}" -C "$HOME/.local/blood"
+          echo "$HOME/.local/blood" >> "$GITHUB_PATH"
+          rm -rf "${tmp}"
+
+      - name: Verify Blood version
+        run: blood --version
+
+      - name: Blood check
+        run: blood check
+
+      - name: Blood test (VM)
+        run: blood test --engine vm
+
+      - name: Blood lint
+        run: blood lint
+
+  powershell-audit:
+    name: PowerShell syntax & analyzer
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Hygiene audit
+        shell: pwsh
+        run: .\orchestrator.ps1 -Stage audit
+
+      - name: PowerShell syntax check
+        shell: pwsh
+        run: .\orchestrator.ps1 -Stage scripts
+
+      - name: PSScriptAnalyzer check
+        shell: pwsh
+        run: |
+          if (-not (Get-Module -ListAvailable -Name PSScriptAnalyzer)) {
+            Install-Module -Name PSScriptAnalyzer -Scope CurrentUser -Force -ErrorAction Stop
+          }
+          .\orchestrator.ps1 -Stage analyze

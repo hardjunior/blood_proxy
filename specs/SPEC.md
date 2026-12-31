@@ -1,6 +1,6 @@
 # Especificação Técnica — `blood_proxy`
 
-- **Versão do spec:** `1.2` (Fase 3)
+- **Versão do spec:** `1.3` (Fase 4)
 - **Escopo:** proxy HTTP/1.1 local, portal web guiado, filtros combinados, `repeater`, `decoder` e orquestração opcional de `mitmweb` no Windows.
 
 ## 1. Requisitos funcionais
@@ -86,7 +86,7 @@
 - **RNF-02 (Zero XSS no portal):** todo conteúdo vindo de tráfego HTTP ou query strings deve ser inserido via DOM `textContent` / `.value`, nunca `innerHTML`.
 - **RNF-03 (Sem shell injection):** processos filhos devem ser lançados com `std.sys.Command` (`program` + `args[]`) e scripts PowerShell com parâmetros tipados.
 - **RNF-04 (Portabilidade):** nenhum caminho pessoal ou domínio privado pode existir em arquivos versionados.
-- **RNF-05 (Qualidade):** toda mudança deve passar em `orchestrator.ps1 -Stage pipeline` (`audit`, `scripts`, `check`, `test`, `lint`, `build`, `smoke`).
+- **RNF-05 (Qualidade):** toda mudança deve passar em `orchestrator.ps1 -Stage full` (`audit`, `scripts`, `analyze`, `check`, `test`, `lint`, `build`, `smoke`, `integration`, `package`) e no workflow `.github/workflows/ci.yml`.
 
 ## 3. Fora de escopo (v1.0)
 

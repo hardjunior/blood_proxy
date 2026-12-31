@@ -26,18 +26,24 @@
 Use o script [orchestrator.ps1](../orchestrator.ps1) para executar todas as verificações de forma padronizada:
 
 ```powershell
-# Pipeline completo: audit -> scripts -> check -> test -> lint -> build -> smoke
+# Pipeline rápido: audit -> scripts -> check -> test -> lint -> build -> smoke
 .\orchestrator.ps1
+
+# Pipeline completo: inclui PSScriptAnalyzer, testes de integração e pacote ZIP
+.\orchestrator.ps1 -Stage full
 
 # Etapas individuais
 .\orchestrator.ps1 -Stage status
 .\orchestrator.ps1 -Stage audit
 .\orchestrator.ps1 -Stage scripts
+.\orchestrator.ps1 -Stage analyze
 .\orchestrator.ps1 -Stage check
 .\orchestrator.ps1 -Stage test
 .\orchestrator.ps1 -Stage lint
 .\orchestrator.ps1 -Stage build
 .\orchestrator.ps1 -Stage smoke
+.\orchestrator.ps1 -Stage integration
+.\orchestrator.ps1 -Stage package
 ```
 
 ## Convenções de código Blood
