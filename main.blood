@@ -2,7 +2,7 @@
 namespace blood_proxy
 
 pub fn usage() -> str {
-    "blood_proxy - portal guiado, proxy HTTP/1.1 & orquestrador mitmweb\n\nUsage:\n  blood_proxy                              Inicia o portal em http://127.0.0.1:8080/ e abre no navegador\n  blood_proxy proxy [port] [--no-open]     Inicia o portal/proxy na porta indicada\n  blood_proxy app <app.exe> [port] [args]  Inicia um aplicativo .exe configurado para o proxy\n  blood_proxy repeater <file> [host:port]  Reenvia uma requisicao HTTP/1.1 salva\n  blood_proxy decode <op> <text>           Ops: base64-enc | base64-dec | hex-enc | hex-dec | url-enc | url-dec\n  blood_proxy inspect <raw-http-file>      Analisa e exibe uma requisicao HTTP/1.1 salva\n  blood_proxy help                         Mostra esta ajuda\n"
+    "blood_proxy - portal guiado, proxy HTTP/1.1 concorrente & orquestrador mitmweb\n\nUsage:\n  blood_proxy                                           Abre o portal em http://127.0.0.1:8080/\n  blood_proxy proxy [port] [--no-open] [--timeout-ms N] [--workers N]\n  blood_proxy app <app.exe> [port] [args]               Inicia um .exe configurado para o proxy\n  blood_proxy repeater <file> [host:port] [--timeout-ms N]\n  blood_proxy decode <op> <text>                        base64-enc | base64-dec | hex-enc | hex-dec | url-enc | url-dec\n  blood_proxy inspect <raw-http-file>                   Analisa e exibe uma requisicao HTTP/1.1 salva\n  blood_proxy help                                      Mostra esta ajuda\n"
 }
 
 pub fn run_decode(op: str, text: str) -> str fails { std.Malformed } {
@@ -33,10 +33,11 @@ pub fn inspect_text(raw: str) -> str fails { ParseError } {
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process } {
+    provide { std.tasks.PoolTasks } {
     try {
         let args = std.os.args()
         if args.is_empty() {
-            serve_proxy(8080, true)?
+            serve_proxy(ProxyConfig.default(8080, true))?
             return 0
         }
         let cmd: view str = args[0]
@@ -46,12 +47,47 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                 0
             },
             "proxy" => {
-                let port: u16 = 8080
-                let auto_open = true
-                for i in 1..args.len() {
+                let cfg = ProxyConfig.default(8080, true)
+                let i: u64 = 1
+                while i < args.len() {
                     let a: view str = args[i]
                     if a == "--no-open" {
-                        auto_open = false
+                        cfg.auto_open = false
+                        i += 1
+                        continue
+                    }
+                    if a == "--timeout-ms" {
+                        if i + 1 >= args.len() {
+                            std.sys.Stdio.eprintln("missing value for --timeout-ms")
+                            return 2
+                        }
+                        let t = std.num.parse_u64(args[i + 1]) catch {
+                            _ => {
+                                std.sys.Stdio.eprintln("invalid timeout: ${args[i + 1]}")
+                                return 2
+                            },
+                        }
+                        cfg.upstream_timeout_ms = t
+                        i += 2
+                        continue
+                    }
+                    if a == "--workers" {
+                        if i + 1 >= args.len() {
+                            std.sys.Stdio.eprintln("missing value for --workers")
+                            return 2
+                        }
+                        let w = std.num.parse_u64(args[i + 1]) catch {
+                            _ => {
+                                std.sys.Stdio.eprintln("invalid workers: ${args[i + 1]}")
+                                return 2
+                            },
+                        }
+                        if w == 0 || w > 64 {
+                            std.sys.Stdio.eprintln("workers out of range (1..64): $w")
+                            return 2
+                        }
+                        cfg.workers = w
+                        i += 2
                         continue
                     }
                     let p = std.num.parse_u64(a) catch {
@@ -64,9 +100,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                         std.sys.Stdio.eprintln("port out of range: $p")
                         return 2
                     }
-                    port = p.to_u16()
+                    cfg.port = p.to_u16()
+                    i += 1
                 }
-                serve_proxy(port, auto_open)?
+                serve_proxy(cfg)?
                 0
             },
             "app" => {
@@ -105,29 +142,48 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
             },
             "repeater" => {
                 if args.len() < 2 {
-                    std.sys.Stdio.eprintln("usage: blood_proxy repeater <raw-http-file> [host:port]")
+                    std.sys.Stdio.eprintln("usage: blood_proxy repeater <raw-http-file> [host:port] [--timeout-ms N]")
                     return 2
                 }
-                let raw = std.sys.Fs.read_text(args[1])?
-                let req = parse_request(raw) catch {
+                let raw_bytes = std.sys.Fs.read(args[1])?
+                let (req, raw_body) = parse_request_bytes(raw_bytes.view_of()) catch {
                     _ => {
                         std.sys.Stdio.eprintln("failed to parse HTTP request")
                         return 1
                     },
                 }
-                if args.len() > 2 {
-                    let (h, p) = split_host_port(args[2], req.port) catch {
+                let timeout_ms: u64 = 10_000
+                let i: u64 = 2
+                while i < args.len() {
+                    let a: view str = args[i]
+                    if a == "--timeout-ms" {
+                        if i + 1 >= args.len() {
+                            std.sys.Stdio.eprintln("missing value for --timeout-ms")
+                            return 2
+                        }
+                        let t = std.num.parse_u64(args[i + 1]) catch {
+                            _ => {
+                                std.sys.Stdio.eprintln("invalid timeout: ${args[i + 1]}")
+                                return 2
+                            },
+                        }
+                        timeout_ms = t
+                        i += 2
+                        continue
+                    }
+                    let (h, p) = split_host_port(a, req.port) catch {
                         _ => {
-                            std.sys.Stdio.eprintln("invalid target host:port: ${args[2]}")
+                            std.sys.Stdio.eprintln("invalid target host:port: $a")
                             return 2
                         },
                     }
                     req.host = h
                     req.port = p
+                    i += 1
                 }
-                let resp = forward_request(req) catch {
+                let (resp_bytes, _chunked) = forward_request_bytes(req, raw_body.view_of(), timeout_ms) catch {
                     std.sys.IoError { .. } => {
-                        std.sys.Stdio.eprintln("upstream connection failed: ${req.host}:${req.port}")
+                        std.sys.Stdio.eprintln("upstream connection failed or timed out: ${req.host}:${req.port}")
                         return 1
                     },
                     std.Malformed { .. } => {
@@ -139,7 +195,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
                         return 1
                     },
                 }
-                std.sys.Stdio.write_out("$resp\n")?
+                let preview = std.text.from_utf8_lossy(resp_bytes.view_of())
+                std.sys.Stdio.write_out("$preview\n")?
                 0
             },
             "decode" => {
@@ -180,6 +237,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net,
     } catch {
         std.sys.IoError { .. } => 1,
         std.Malformed { .. } => 1,
+    }
     }
 }
 

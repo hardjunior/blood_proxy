@@ -12,6 +12,8 @@ pub struct TrafficEntry {
     pub status: u16
     pub req_bytes: u64
     pub resp_bytes: u64
+    pub is_binary: bool
+    pub decoded_chunked: bool
     pub raw_request: str
     pub raw_response: str
 }
@@ -33,10 +35,20 @@ pub fn History.len(h: History) -> u64 {
     h.entries.len()
 }
 
-pub fn History.record(
+/// Flags describing HTTP payload characteristics stored alongside a transaction.
+@derive(Copy)
+pub struct PayloadFlags {
+    pub is_binary: bool
+    pub decoded_chunked: bool
+}
+
+pub fn History.record_meta(
     mut h: History,
     req: HttpRequest,
     status: u16,
+    req_bytes: u64,
+    resp_bytes: u64,
+    flags: PayloadFlags,
     raw_request: str,
     raw_response: str,
 ) -> u64 {
@@ -49,8 +61,10 @@ pub fn History.record(
         port: req.port,
         target: req.origin_path.clone(),
         status,
-        req_bytes: raw_request.len(),
-        resp_bytes: raw_response.len(),
+        req_bytes,
+        resp_bytes,
+        is_binary: flags.is_binary,
+        decoded_chunked: flags.decoded_chunked,
         raw_request: raw_request.clone(),
         raw_response: raw_response.clone(),
     }
@@ -58,9 +72,34 @@ pub fn History.record(
     id
 }
 
+pub fn History.record(
+    mut h: History,
+    req: HttpRequest,
+    status: u16,
+    raw_request: str,
+    raw_response: str,
+) -> u64 {
+    h.record_meta(
+        req,
+        status,
+        raw_request.len(),
+        raw_response.len(),
+        PayloadFlags { is_binary: false, decoded_chunked: false },
+        raw_request,
+        raw_response,
+    )
+}
+
 /// Formats one entry as a compact single-line log row.
 pub fn format_entry_line(e: TrafficEntry) -> str {
-    "#${e.id} ${e.status} ${e.method} http://${e.host}:${e.port}${e.target} (req=${e.req_bytes}B resp=${e.resp_bytes}B)"
+    let flags = ""
+    if e.is_binary {
+        flags.push(" [binary]")
+    }
+    if e.decoded_chunked {
+        flags.push(" [chunked]")
+    }
+    "#${e.id} ${e.status} ${e.method} http://${e.host}:${e.port}${e.target} (req=${e.req_bytes}B resp=${e.resp_bytes}B)$flags"
 }
 
 /// Structured traffic filter shared between the web portal, `/history.json`, and `mitmweb` export.

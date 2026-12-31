@@ -1,6 +1,6 @@
 # Especificação Técnica — `blood_proxy`
 
-- **Versão do spec:** `1.0`
+- **Versão do spec:** `1.1` (Fase 2)
 - **Escopo:** proxy HTTP/1.1 local, portal web guiado, filtros combinados, `repeater`, `decoder` e orquestração opcional de `mitmweb` no Windows.
 
 ## 1. Requisitos funcionais
@@ -11,7 +11,11 @@
 - Reescreve requisições encaminhadas para *origin-form*, remove `Proxy-Connection`, garante header `Host` e define `Connection: close`.
 - Suporta hosts IPv4, nomes DNS e literais IPv6 (`[::1]:8080`).
 - Requisições `CONNECT` devem ser registradas no histórico e responder **`501 Not Implemented`**.
-- Erros de sintaxe/UTF-8 devem responder **`400 Bad Request`**; falhas de DNS/conexão upstream devem responder **`502 Bad Gateway`**.
+- Respostas com `Transfer-Encoding: chunked` são decodificadas automaticamente para corpo completo com `Content-Length` reescrito (suporta extensões de chunk e trailers).
+- Payloads binários (não-UTF-8) são encaminhados byte a byte sem corrupção; o histórico armazena prévia UTF-8 *lossy* e os flags `is_binary` e `decoded_chunked`.
+- Conexões upstream aplicam timeout configurável (`--timeout-ms`, padrão `10000` ms; `0` desativa).
+- O servidor atende múltiplos clientes concorrentemente com pool de workers (`std.tasks` + `std.sync.Channel` + `std.sync.Mutex<History>`, `--workers`, padrão `4`, faixa `1..64`).
+- Erros de sintaxe/UTF-8 devem responder **`400 Bad Request`**; falhas de DNS/conexão/timeout upstream devem responder **`502 Bad Gateway`**.
 
 ### RF-02 — Detecção de auto-requisição e portal web
 - Requisições `GET` cujo destino seja `127.0.0.1:<porta>`, `localhost:<porta>`, `[::1]:<porta>` ou `blood.proxy` não devem ser encaminhadas para upstream.
@@ -22,7 +26,7 @@
 
 | Endpoint | Resposta | Campos / Comportamento |
 | :--- | :--- | :--- |
-| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, chrome_installed, captured_count, mitm_script_ready }` |
+| `GET /api/status` | `200 application/json` | `{ blood_proxy_port, mitm_proxy_port, mitm_web_port, mitmweb_installed, ca_cert_generated, chrome_installed, captured_count, mitm_script_ready, upstream_timeout_ms, workers }` |
 | `GET /api/start-mitmweb` | `200 application/json` | Query: `filter` ou `host`, `method`, `status`, `q`. Inicia `start-mitmweb.ps1` com filtro aplicado. Retorna `{ ok, message }`. |
 | `GET /api/open-chrome` | `200 application/json` | Query: `url`, `port`. Abre Chrome isolado apontando para `127.0.0.1:<port>`. Retorna `{ ok, message }`. |
 | `GET /api/launch-app` | `200 application/json` | Query: `exe`, `port`, `args`. Valida extensão `.exe` e existência antes de executar. Retorna `{ ok, message }`. |
@@ -50,6 +54,8 @@
   "status": 200,
   "req_bytes": 120,
   "resp_bytes": 540,
+  "is_binary": false,
+  "decoded_chunked": false,
   "raw_request": "GET http://example.com/ HTTP/1.1\r\n...",
   "raw_response": "HTTP/1.1 200 OK\r\n..."
 }
@@ -60,9 +66,9 @@
 | Comando | Contrato |
 | :--- | :--- |
 | `blood_proxy` | Equivalente a `blood_proxy proxy 8080`. |
-| `blood_proxy proxy [porta] [--no-open]` | `porta` em `1..65535`; código `2` em argumento inválido. |
+| `blood_proxy proxy [porta] [--no-open] [--timeout-ms N] [--workers N]` | `porta` em `1..65535`; `workers` em `1..64`; código `2` em argumento inválido. |
 | `blood_proxy app <app.exe> [porta] [args]` | Exige extensão `.exe` e arquivo existente; código `2` em validação, `1` em falha de execução. |
-| `blood_proxy repeater <arquivo> [host:port]` | Lê arquivo HTTP/1.1, aplica override opcional de destino e imprime resposta upstream. |
+| `blood_proxy repeater <arquivo> [host:port] [--timeout-ms N]` | Lê arquivo HTTP/1.1 (binário-safe), aplica override opcional de destino e imprime resposta upstream. |
 | `blood_proxy inspect <arquivo>` | Imprime metadados, headers, `Content-Length` (se existir) e forma reescrita. |
 | `blood_proxy decode <op> <texto>` | `base64-enc`, `base64-dec`, `hex-enc`, `hex-dec`, `url-enc`, `url-dec`. |
 | `blood_proxy help` | Exibe ajuda e retorna código `0`. |

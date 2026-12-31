@@ -9,11 +9,11 @@
 - [x] Launcher de aplicativos `.exe` e Chrome isolado via scripts PowerShell
 - [x] Orquestrador de qualidade (`orchestrator.ps1`), documentação (`docs/`) e especificação (`specs/`)
 
-## Fase 2 — Robustez HTTP/1.1 & Concorrência
-- [ ] Decodificação completa de respostas `Transfer-Encoding: chunked`
-- [ ] Suporte a payloads binários (não-UTF-8) usando `Bytes` em vez de `str`
-- [ ] Atendimento concorrente de múltiplos clientes (`std.tasks` / structured concurrency)
-- [ ] Timeout configurável para conexões upstream lentas
+## Fase 2 — Robustez HTTP/1.1 & Concorrência (concluída)
+- [x] Decodificação completa de respostas `Transfer-Encoding: chunked`
+- [x] Suporte a payloads binários (não-UTF-8) usando `Bytes` em vez de `str`
+- [x] Atendimento concorrente de múltiplos clientes (`std.tasks` / structured concurrency)
+- [x] Timeout configurável para conexões upstream lentas
 
 ## Fase 3 — Produtividade & Persistência
 - [ ] Coleções salvas do `repeater` em disco (JSON)

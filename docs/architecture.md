@@ -73,8 +73,9 @@ flowchart TD
 
 ## Fluxo de requisições
 
-1. `handle_client` lê o cabeçalho HTTP/1.1 e, quando presente, o corpo limitado por `Content-Length`.
-2. `parse_request` normaliza `host`, `port` e `origin_path` (aceitando *absolute-form* e *origin-form*).
-3. Se `method == "GET"` e `is_dashboard_request` for verdadeiro, responde localmente com portal HTML, `/api/status`, `/api/*`, `/history` ou `/history.json`.
+1. `handle_client` lê a requisição como bytes brutos (`read_http_bytes`), preservando payloads binários e detectando `Content-Length` ou `Transfer-Encoding: chunked`.
+2. `parse_request_bytes` normaliza `host`, `port` e `origin_path` (aceitando *absolute-form* e *origin-form*) mantendo o corpo bruto em `Vec<u8>`.
+3. Se `method == "GET"` e `is_dashboard_request` for verdadeiro, responde localmente com portal HTML, `/api/status`, `/api/*`, `/history` ou `/history.json` (lendo o `History` protegido por `std.sync.Mutex`).
 4. Se `method == "CONNECT"`, registra a tentativa no histórico e responde `501 Not Implemented`.
-5. Caso contrário, `forward_request` resolve o destino via IP literal ou `std.sys.Dns`, envia a requisição reescrita com `Connection: close`, registra o resultado no histórico e devolve a resposta ao cliente.
+5. Caso contrário, `forward_request_bytes` resolve o destino via IP literal ou `std.sys.Dns`, conecta com `timeout_to_timespec(upstream_timeout_ms)`, envia os bytes reescritos com `Connection: close`, decodifica respostas `chunked` se necessário, registra prévia UTF-8 *lossy* + flags (`is_binary`, `decoded_chunked`) e devolve os bytes exatos ao cliente.
+6. `serve_proxy` distribui conexões aceitas para um pool de workers (`std.tasks.PoolTasks` + `std.sync.Channel<std.os.Fd>`), permitindo atendimento concorrente de múltiplos clientes.

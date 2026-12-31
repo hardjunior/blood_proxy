@@ -36,6 +36,181 @@ pub enum ParseError {
     BadHeader
     MissingHost
     BadPort
+    BadChunked
+}
+
+/// Finds the first occurrence of `needle` in `hay` starting at byte offset `start`.
+pub fn find_bytes_from(hay: [u8], needle: [u8], start: u64) -> Option<u64> {
+    if needle.is_empty() || needle.len() > hay.len() || start >= hay.len() {
+        return .None
+    }
+    let last = hay.len() - needle.len()
+    if start > last {
+        return .None
+    }
+    for i in start..=last {
+        let matched = for j in 0..needle.len() {
+            if hay[i + j] != needle[j] {
+                break false
+            }
+        } else {
+            true
+        }
+        if matched {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Finds the first occurrence of `needle` in `hay`.
+pub fn find_bytes(hay: [u8], needle: [u8]) -> Option<u64> {
+    find_bytes_from(hay, needle, 0)
+}
+
+/// Returns true if `bytes` is NOT valid UTF-8 (binary payload).
+pub fn is_binary_bytes(bytes: [u8]) -> bool {
+    if bytes.is_empty() {
+        return false
+    }
+    let check: Option<()> = try std.bytes.validate_utf8(bytes)
+    check.is_none()
+}
+
+/// Returns true when headers declare `Transfer-Encoding: chunked`.
+pub fn is_chunked(headers: [HttpHeader]) -> bool {
+    let .Some(v) = find_header(headers, "Transfer-Encoding") else {
+        return false
+    }
+    let lower = std.text.ascii_lower_str(v)
+    lower.contains("chunked")
+}
+
+/// Checks whether a raw byte buffer starting at `body_start` contains a chunked terminator (`0\r\n...\r\n`).
+pub fn has_chunked_end(raw: [u8], body_start: u64) -> bool {
+    if body_start >= raw.len() {
+        return false
+    }
+    let rem = raw.len() - body_start
+    if rem >= 5 {
+        if raw[body_start] == '0' &&
+            raw[body_start + 1] == '\r' &&
+            raw[body_start + 2] == '\n' &&
+            raw[body_start + 3] == '\r' &&
+            raw[body_start + 4] == '\n'
+        {
+            return true
+        }
+    }
+    let pat: Vec<u8> = ['\r', '\n', '0', '\r', '\n']
+    let .Some(idx) = find_bytes_from(raw, pat.view_of(), body_start) else {
+        return false
+    }
+    let after_zero = idx + 5
+    if after_zero + 2 <= raw.len() && raw[after_zero] == '\r' && raw[after_zero + 1] == '\n' {
+        return true
+    }
+    let end_trailers: Vec<u8> = ['\r', '\n', '\r', '\n']
+    find_bytes_from(raw, end_trailers.view_of(), idx + 3).is_some()
+}
+
+/// Parses an ASCII hexadecimal chunk size (ignoring optional `;extension`).
+priv fn parse_chunk_size(line: [u8]) -> u64 fails { ParseError } {
+    let end = line.len()
+    for i in 0..line.len() {
+        if line[i] == ';' {
+            end = i
+            break
+        }
+    }
+    let start: u64 = 0
+    while start < end && (line[start] == ' ' || line[start] == '\t') {
+        start += 1
+    }
+    while end > start && (line[end - 1] == ' ' || line[end - 1] == '\t') {
+        end -= 1
+    }
+    if start == end {
+        fail .BadChunked
+    }
+    let total: u64 = 0
+    for i in start..end {
+        let .Some(nib) = std.enc.hex_nibble(line[i]) else {
+            fail .BadChunked
+        }
+        if total > (std.u64.MAX >> 4) {
+            fail .BadChunked
+        }
+        total = (total << 4) + nib.to_u64()
+    }
+    total
+}
+
+/// Decodes an HTTP/1.1 `Transfer-Encoding: chunked` body into raw bytes.
+pub fn decode_chunked_bytes(body: [u8]) -> Vec<u8> fails { ParseError } {
+    let out = std.bytes.Bytes.new()
+    let crlf: Vec<u8> = ['\r', '\n']
+    let pos: u64 = 0
+    loop {
+        let .Some(line_end) = find_bytes_from(body, crlf.view_of(), pos) else {
+            fail .BadChunked
+        }
+        let size_line = body[pos..line_end]
+        let chunk_len = parse_chunk_size(size_line)?
+        pos = line_end + 2
+        if chunk_len == 0 {
+            break
+        }
+        if pos + chunk_len + 2 > body.len() {
+            fail .BadChunked
+        }
+        out.push_bytes(body[pos..(pos + chunk_len)])
+        pos += chunk_len
+        if body[pos] != '\r' || body[pos + 1] != '\n' {
+            fail .BadChunked
+        }
+        pos += 2
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+/// Decodes a chunked HTTP/1.1 response, rewriting headers to `Content-Length: <decoded_len>`.
+/// Returns `(response_bytes, was_chunked)`.
+pub fn decode_chunked_response(raw: [u8]) -> (Vec<u8>, bool) {
+    let sep_pat: Vec<u8> = ['\r', '\n', '\r', '\n']
+    let .Some(sep) = find_bytes(raw, sep_pat.view_of()) else {
+        return (raw.to_vec(), false)
+    }
+    let meta = parse_response_meta_bytes(raw) catch {
+        ParseError.Empty | ParseError.IncompleteHeaders | ParseError.BadStartLine | ParseError.BadHeader | ParseError.MissingHost | ParseError.BadPort | ParseError.BadChunked => return (raw.to_vec(), false),
+    }
+    if !is_chunked(meta.headers.view_of()) {
+        return (raw.to_vec(), false)
+    }
+    let body_start = sep + 4
+    let decoded = decode_chunked_bytes(raw[body_start..raw.len()]) catch {
+        ParseError.Empty | ParseError.IncompleteHeaders | ParseError.BadStartLine | ParseError.BadHeader | ParseError.MissingHost | ParseError.BadPort | ParseError.BadChunked => return (raw.to_vec(), false),
+    }
+    let head = "${meta.version} ${meta.status}"
+    if !meta.reason.is_empty() {
+        head.push(" ${meta.reason}")
+    }
+    head.push("\r\n")
+    for h in meta.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Transfer-Encoding") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Content-Length") {
+            continue
+        }
+        head.push("${h.name}: ${h.value}\r\n")
+    }
+    head.push("Content-Length: ${decoded.len()}\r\n")
+    head.push("X-Blood-Decoded-Chunked: true\r\n\r\n")
+    let out = std.bytes.Bytes.with_capacity(head.len() + decoded.len())
+    out.push_str(head)
+    out.push_bytes(decoded.view_of())
+    (std.bytes.Bytes.into_vec(move out), true)
 }
 
 /// Splits a host string like "example.com:8080" or "[::1]:8080" into (host, port).
@@ -252,6 +427,78 @@ pub fn parse_response_meta(raw: str) -> HttpResponseMeta fails { ParseError } {
     }
 }
 
+/// Parses a raw HTTP/1.1 request from arbitrary bytes (binary-safe body).
+pub fn parse_request_bytes(raw: [u8]) -> (HttpRequest, Vec<u8>) fails { ParseError } {
+    if raw.is_empty() {
+        fail .Empty
+    }
+    let sep_pat: Vec<u8> = ['\r', '\n', '\r', '\n']
+    let .Some(sep) = find_bytes(raw, sep_pat.view_of()) else {
+        fail .IncompleteHeaders
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..sep]) catch {
+        Malformed { .. } => fail .BadHeader,
+    }
+    let body_bytes = raw[(sep + 4)..raw.len()].to_vec()
+    let body_preview = std.text.from_utf8_lossy(body_bytes.view_of())
+    let req = parse_request("${head_str}\r\n\r\n")?
+    let with_body = HttpRequest {
+        method: req.method,
+        target: req.target,
+        version: req.version,
+        headers: req.headers,
+        body: body_preview,
+        host: req.host,
+        port: req.port,
+        origin_path: req.origin_path,
+    }
+    (with_body, body_bytes)
+}
+
+/// Parses response status line and headers from arbitrary bytes (binary-safe body).
+pub fn parse_response_meta_bytes(raw: [u8]) -> HttpResponseMeta fails { ParseError } {
+    let sep_pat: Vec<u8> = ['\r', '\n', '\r', '\n']
+    let .Some(sep) = find_bytes(raw, sep_pat.view_of()) else {
+        fail .IncompleteHeaders
+    }
+    let head_str = std.text.from_utf8_slice(raw[0..sep]) catch {
+        Malformed { .. } => fail .BadHeader,
+    }
+    parse_response_meta("${head_str}\r\n\r\n")?
+}
+
+/// Serializes an HTTP request in origin-form with exact raw binary body bytes.
+pub fn format_origin_request_bytes(req: HttpRequest, raw_body: [u8]) -> Vec<u8> {
+    let head = "${req.method} ${req.origin_path} HTTP/1.1\r\n"
+    let saw_host = false
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Proxy-Connection") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Connection") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Host") {
+            saw_host = true
+        }
+        head.push("${h.name}: ${h.value}\r\n")
+    }
+    if !saw_host {
+        if req.port == 80 {
+            head.push("Host: ${req.host}\r\n")
+        } else {
+            head.push("Host: ${req.host}:${req.port}\r\n")
+        }
+    }
+    head.push("Connection: close\r\n\r\n")
+    let out = std.bytes.Bytes.with_capacity(head.len() + raw_body.len())
+    out.push_str(head)
+    if !raw_body.is_empty() {
+        out.push_bytes(raw_body)
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
 /// Serializes an HTTP request in origin-form suitable for forwarding upstream.
 /// Strips hop-by-hop `Proxy-Connection` and forces `Connection: close`.
 pub fn format_origin_request(req: HttpRequest) -> str {
@@ -336,4 +583,43 @@ test "split ipv6 host and port" {
     let (h2, p2) = split_host_port("[::1]", 80)?
     assert h2 == "::1"
     assert p2 == 80
+}
+
+test "decode chunked body with extensions and trailers" {
+    let raw = std.bytes.of_str("5;ext=1\r\nhello\r\n6\r\n world\r\n0\r\nX-Trailer: ok\r\n\r\n")
+    let dec = decode_chunked_bytes(raw.view_of())?
+    assert std.text.from_utf8_slice(dec.view_of())? == "hello world"
+}
+
+test "decode chunked empty body" {
+    let raw = std.bytes.of_str("0\r\n\r\n")
+    let dec = decode_chunked_bytes(raw.view_of())?
+    assert dec.is_empty()
+}
+
+test "decode chunked response rewrites headers" {
+    let raw = std.bytes.of_str("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nContent-Type: text/plain\r\n\r\n4\r\ntest\r\n2\r\n!!\r\n0\r\n\r\n")
+    assert has_chunked_end(raw.view_of(), 73)
+    let (out, was_chunked) = decode_chunked_response(raw.view_of())
+    assert was_chunked
+    let text = std.text.from_utf8_slice(out.view_of())?
+    assert !text.contains("Transfer-Encoding: chunked")
+    assert text.contains("Content-Length: 6\r\n")
+    assert text.ends_with("\r\n\r\ntest!!")
+}
+
+test "binary payload detection and parsing" {
+    let raw = std.bytes.Bytes.new()
+    raw.push_str("POST /bin HTTP/1.1\r\nHost: example.com\r\nContent-Length: 3\r\n\r\n")
+    raw.push_byte(0xFF)
+    raw.push_byte(0x00)
+    raw.push_byte(0xFE)
+    assert is_binary_bytes(raw.view_of())
+    let (req, body) = parse_request_bytes(raw.view_of())?
+    assert req.method == "POST"
+    assert req.host == "example.com"
+    assert body.len() == 3
+    assert body[0] == 0xFF
+    assert body[1] == 0x00
+    assert body[2] == 0xFE
 }
