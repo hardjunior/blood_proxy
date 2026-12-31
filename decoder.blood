@@ -1,0 +1,59 @@
+/// Clean-room encoding/decoding workbench (Base64, Hex, URL component).
+namespace blood_proxy
+
+/// Encodes text as standard Base64.
+pub fn encode_base64(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    std.enc.base64_str(bytes.view_of(), .Standard)
+}
+
+/// Decodes standard Base64 into UTF-8 text.
+pub fn decode_base64(input: str) -> str fails { std.Malformed } {
+    let bytes = std.bytes.of_str(input.trim())
+    let raw = std.enc.base64_decode_vec(bytes.view_of(), .Standard)?
+    std.text.from_utf8(raw)?
+}
+
+/// Encodes text as lowercase hexadecimal.
+pub fn encode_hex(input: str) -> str {
+    let bytes = std.bytes.of_str(input)
+    std.enc.hex_str(bytes.view_of())
+}
+
+/// Decodes hexadecimal into UTF-8 text.
+pub fn decode_hex(input: str) -> str fails { std.Malformed } {
+    let raw = std.enc.hex_decode_vec(input.trim())?
+    std.text.from_utf8(raw)?
+}
+
+/// Percent-encodes a URL component.
+pub fn encode_url(input: str) -> str {
+    let out = ""
+    std.url.encode_component(mut out, input)
+    out
+}
+
+/// Percent-decodes a URL component.
+pub fn decode_url(input: str) -> str fails { std.Malformed } {
+    let out = ""
+    std.url.decode_component(input, mut out)?
+    out
+}
+
+test "base64 roundtrip" {
+    let enc = encode_base64("blood proxy")
+    assert enc == "Ymxvb2QgcHJveHk="
+    assert decode_base64(enc)? == "blood proxy"
+}
+
+test "hex roundtrip" {
+    let enc = encode_hex("GET /")
+    assert enc == "474554202f"
+    assert decode_hex(enc)? == "GET /"
+}
+
+test "url component roundtrip" {
+    let enc = encode_url("a=1&b=hello world")
+    assert enc.contains("%26")
+    assert decode_url(enc)? == "a=1&b=hello world"
+}

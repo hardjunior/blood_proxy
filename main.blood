@@ -1,0 +1,200 @@
+/// CLI entrypoint for `blood_proxy` — a clean-room HTTP/1.1 debugging proxy & decoder in Blood.
+namespace blood_proxy
+
+pub fn usage() -> str {
+    "blood_proxy - portal guiado, proxy HTTP/1.1 & orquestrador mitmweb\n\nUsage:\n  blood_proxy                              Inicia o portal em http://127.0.0.1:8080/ e abre no navegador\n  blood_proxy proxy [port] [--no-open]     Inicia o portal/proxy na porta indicada\n  blood_proxy app <app.exe> [port] [args]  Inicia um aplicativo .exe configurado para o proxy\n  blood_proxy repeater <file> [host:port]  Reenvia uma requisicao HTTP/1.1 salva\n  blood_proxy decode <op> <text>           Ops: base64-enc | base64-dec | hex-enc | hex-dec | url-enc | url-dec\n  blood_proxy inspect <raw-http-file>      Analisa e exibe uma requisicao HTTP/1.1 salva\n  blood_proxy help                         Mostra esta ajuda\n"
+}
+
+pub fn run_decode(op: str, text: str) -> str fails { std.Malformed } {
+    match op {
+        "base64-enc" => encode_base64(text),
+        "base64-dec" => decode_base64(text)?,
+        "hex-enc" => encode_hex(text),
+        "hex-dec" => decode_hex(text)?,
+        "url-enc" => encode_url(text),
+        "url-dec" => decode_url(text)?,
+        _ => fail std.Malformed { at: 0 },
+    }
+}
+
+pub fn inspect_text(raw: str) -> str fails { ParseError } {
+    let req = parse_request(raw)?
+    let out = "Method: ${req.method}\nHost: ${req.host}:${req.port}\nOrigin-Path: ${req.origin_path}\nVersion: ${req.version}\nHeaders: ${req.headers.len()}\n"
+    for h in req.headers {
+        out.push("  ${h.name}: ${h.value}\n")
+    }
+    if content_length(req.headers.view_of()) is .Some(cl) {
+        out.push("Content-Length: $cl\n")
+    }
+    out.push("Body-Bytes: ${req.body.len()}\n")
+    out.push("--- Rewritten for origin ---\n")
+    out.push(format_origin_request(req))
+    out
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Net, std.sys.Dns, std.sys.Process } {
+    try {
+        let args = std.os.args()
+        if args.is_empty() {
+            serve_proxy(8080, true)?
+            return 0
+        }
+        let cmd: view str = args[0]
+        match cmd {
+            "help" | "-h" | "--help" => {
+                std.sys.Stdio.write_out(usage())?
+                0
+            },
+            "proxy" => {
+                let port: u16 = 8080
+                let auto_open = true
+                for i in 1..args.len() {
+                    let a: view str = args[i]
+                    if a == "--no-open" {
+                        auto_open = false
+                        continue
+                    }
+                    let p = std.num.parse_u64(a) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("invalid port: $a")
+                            return 2
+                        },
+                    }
+                    if p == 0 || p > 65535 {
+                        std.sys.Stdio.eprintln("port out of range: $p")
+                        return 2
+                    }
+                    port = p.to_u16()
+                }
+                serve_proxy(port, auto_open)?
+                0
+            },
+            "app" => {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood_proxy app <caminho.exe> [porta-proxy] [args]")
+                    return 2
+                }
+                let exe = args[1]
+                if !is_exe_path(exe) {
+                    std.sys.Stdio.eprintln("O caminho precisa terminar em .exe: $exe")
+                    return 2
+                }
+                let port: u16 = 8082
+                if args.len() > 2 {
+                    let p = std.num.parse_u64(args[2]) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("invalid port: ${args[2]}")
+                            return 2
+                        },
+                    }
+                    if p == 0 || p > 65535 {
+                        std.sys.Stdio.eprintln("port out of range: $p")
+                        return 2
+                    }
+                    port = p.to_u16()
+                }
+                let app_args = if args.len() > 3 { args[3].clone() } else { "" }
+                let res = run_portal_action(app_action_args(exe, port, app_args))
+                if res.ok {
+                    std.sys.Stdio.write_out("${res.message}\n")?
+                    0
+                } else {
+                    std.sys.Stdio.eprintln(res.message)
+                    1
+                }
+            },
+            "repeater" => {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood_proxy repeater <raw-http-file> [host:port]")
+                    return 2
+                }
+                let raw = std.sys.Fs.read_text(args[1])?
+                let req = parse_request(raw) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("failed to parse HTTP request")
+                        return 1
+                    },
+                }
+                if args.len() > 2 {
+                    let (h, p) = split_host_port(args[2], req.port) catch {
+                        _ => {
+                            std.sys.Stdio.eprintln("invalid target host:port: ${args[2]}")
+                            return 2
+                        },
+                    }
+                    req.host = h
+                    req.port = p
+                }
+                let resp = forward_request(req) catch {
+                    std.sys.IoError { .. } => {
+                        std.sys.Stdio.eprintln("upstream connection failed: ${req.host}:${req.port}")
+                        return 1
+                    },
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("invalid upstream response")
+                        return 1
+                    },
+                    _ => {
+                        std.sys.Stdio.eprintln("DNS resolution failed: ${req.host}")
+                        return 1
+                    },
+                }
+                std.sys.Stdio.write_out("$resp\n")?
+                0
+            },
+            "decode" => {
+                if args.len() < 3 {
+                    std.sys.Stdio.eprintln("usage: blood_proxy decode <op> <text>")
+                    return 2
+                }
+                let res = run_decode(args[1], args[2]) catch {
+                    std.Malformed { .. } => {
+                        std.sys.Stdio.eprintln("decode failed for op '${args[1]}'")
+                        return 1
+                    },
+                }
+                std.sys.Stdio.write_out("$res\n")?
+                0
+            },
+            "inspect" => {
+                if args.len() < 2 {
+                    std.sys.Stdio.eprintln("usage: blood_proxy inspect <raw-http-file>")
+                    return 2
+                }
+                let raw = std.sys.Fs.read_text(args[1])?
+                let report = inspect_text(raw) catch {
+                    _ => {
+                        std.sys.Stdio.eprintln("failed to parse HTTP request")
+                        return 1
+                    },
+                }
+                std.sys.Stdio.write_out(report)?
+                0
+            },
+            _ => {
+                std.sys.Stdio.eprintln("unknown command: $cmd")
+                std.sys.Stdio.write_out(usage())?
+                2
+            },
+        }
+    } catch {
+        std.sys.IoError { .. } => 1,
+        std.Malformed { .. } => 1,
+    }
+}
+
+test "cli decode command works" {
+    assert run_decode("base64-enc", "hi")? == "aGk="
+    assert run_decode("base64-dec", "aGk=")? == "hi"
+    assert run_decode("hex-enc", "ok")? == "6f6b"
+    assert run_decode("url-dec", "a%20b")? == "a b"
+}
+
+test "cli inspect formats parsed request" {
+    let raw = "GET http://example.com/hello HTTP/1.1\r\nHost: example.com\r\nProxy-Connection: keep-alive\r\n\r\n"
+    let out = inspect_text(raw)?
+    assert out.contains("Method: GET\n")
+    assert out.contains("Host: example.com:80\n")
+    assert out.contains("Origin-Path: /hello\n")
+    assert out.contains("GET /hello HTTP/1.1\r\n")
+}

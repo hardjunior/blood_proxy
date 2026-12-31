@@ -1,0 +1,339 @@
+/// Pure HTTP/1.1 message parsing, header helpers, and origin-form rewriting.
+namespace blood_proxy
+
+/// A single HTTP header line.
+pub struct HttpHeader {
+    pub name: str
+    pub value: str
+}
+
+/// A parsed HTTP/1.1 request.
+pub struct HttpRequest {
+    pub method: str
+    pub target: str
+    pub version: str
+    pub headers: Vec<HttpHeader>
+    pub body: str
+    pub host: str
+    pub port: u16
+    pub origin_path: str
+}
+
+/// A parsed HTTP/1.1 response status summary.
+pub struct HttpResponseMeta {
+    pub version: str
+    pub status: u16
+    pub reason: str
+    pub headers: Vec<HttpHeader>
+}
+
+/// Errors produced while parsing an HTTP/1.1 message.
+@derive(Copy)
+pub enum ParseError {
+    Empty
+    IncompleteHeaders
+    BadStartLine
+    BadHeader
+    MissingHost
+    BadPort
+}
+
+/// Splits a host string like "example.com:8080" or "[::1]:8080" into (host, port).
+pub fn split_host_port(raw: str, default_port: u16) -> (str, u16) fails { ParseError } {
+    let trimmed: view str = raw.trim()
+    if trimmed.is_empty() {
+        fail .MissingHost
+    }
+    if trimmed.starts_with("[") {
+        let close = trimmed.find("]") catch {
+            NotFound => fail .MissingHost,
+        }
+        let host = trimmed[1..close].clone()
+        let rest: view str = trimmed[(close + 1)..trimmed.len()]
+        if rest.is_empty() {
+            return (host, default_port)
+        }
+        if !rest.starts_with(":") {
+            fail .BadPort
+        }
+        let port_str: view str = rest[1..rest.len()]
+        let port_u64 = std.num.parse_u64(port_str.to_owned()) catch {
+            Malformed { .. } => fail .BadPort,
+            std.Overflow { .. } => fail .BadPort,
+        }
+        if port_u64 == 0 || port_u64 > 65535 {
+            fail .BadPort
+        }
+        return (host, port_u64.to_u16())
+    }
+    let colon = trimmed.find(":") catch {
+        NotFound => return (trimmed.to_owned(), default_port),
+    }
+    let host = trimmed[0..colon].clone()
+    if host.is_empty() {
+        fail .MissingHost
+    }
+    let port_str: view str = trimmed[(colon + 1)..trimmed.len()]
+    let port_u64 = std.num.parse_u64(port_str.to_owned()) catch {
+        Malformed { .. } => fail .BadPort,
+        std.Overflow { .. } => fail .BadPort,
+    }
+    if port_u64 == 0 || port_u64 > 65535 {
+        fail .BadPort
+    }
+    (host, port_u64.to_u16())
+}
+
+/// Looks up the first header matching `name` (ASCII case-insensitive).
+pub fn find_header(headers: [HttpHeader], name: str) -> Option<str> {
+    for h in headers {
+        if std.text.eq_ignore_ascii_case(h.name, name) {
+            return .Some(h.value.clone())
+        }
+    }
+    .None
+}
+
+/// Extracts `Content-Length` if present and valid.
+pub fn content_length(headers: [HttpHeader]) -> Option<u64> {
+    let .Some(v) = find_header(headers, "Content-Length") else {
+        return .None
+    }
+    let n = std.num.parse_u64(v.trim()) catch {
+        Malformed { .. } => return .None,
+        std.Overflow { .. } => return .None,
+    }
+    .Some(n)
+}
+
+/// Parses an absolute-form HTTP proxy target (e.g. "http://example.com:8080/a?b=1").
+priv fn parse_proxy_target(target: str) -> Option<(str, u16, str)> fails { ParseError } {
+    let lower = std.text.ascii_lower_str(target)
+    if lower.starts_with("http://") {
+        let rest: view str = target[7..target.len()]
+        let slash = rest.find("/") catch {
+            NotFound => {
+                let (h, p) = split_host_port(rest.to_owned(), 80)?
+                return .Some((h, p, "/"))
+            },
+        }
+        let authority: view str = rest[0..slash]
+        let path = rest[slash..rest.len()].clone()
+        let (h, p) = split_host_port(authority.to_owned(), 80)?
+        return .Some((h, p, path))
+    }
+    .None
+}
+
+/// Parses a raw HTTP/1.1 header block (`\r\n` separated).
+priv fn parse_headers(lines: [str], start_idx: u64) -> Vec<HttpHeader> fails { ParseError } {
+    let headers: Vec<HttpHeader> = []
+    for i in start_idx..lines.len() {
+        let line: view str = lines[i]
+        if line.is_empty() {
+            break
+        }
+        let colon = line.find(":") catch {
+            NotFound => fail .BadHeader,
+        }
+        let name = line[0..colon].trim()
+        if name.is_empty() {
+            fail .BadHeader
+        }
+        let value = line[(colon + 1)..line.len()].trim()
+        headers.push(HttpHeader { name, value })
+    }
+    headers
+}
+
+/// Parses a complete raw HTTP/1.1 request message.
+pub fn parse_request(raw: str) -> HttpRequest fails { ParseError } {
+    if raw.is_empty() {
+        fail .Empty
+    }
+    let sep = raw.find("\r\n\r\n") catch {
+        NotFound => fail .IncompleteHeaders,
+    }
+    let head = raw[0..sep].clone()
+    let body = raw[(sep + 4)..raw.len()].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        fail .BadStartLine
+    }
+    let start_line: view str = lines[0]
+    let sp1 = start_line.find(" ") catch {
+        NotFound => fail .BadStartLine,
+    }
+    let method = start_line[0..sp1].clone()
+    let after1: view str = start_line[(sp1 + 1)..start_line.len()]
+    let sp2 = after1.find(" ") catch {
+        NotFound => fail .BadStartLine,
+    }
+    let target = after1[0..sp2].clone()
+    let version = after1[(sp2 + 1)..after1.len()].trim().clone()
+    if method.is_empty() || target.is_empty() || !version.starts_with("HTTP/") {
+        fail .BadStartLine
+    }
+
+    let headers = parse_headers(lines.view_of(), 1)?
+
+    let host: str = ""
+    let port: u16 = 80
+    let origin_path: str = target.clone()
+
+    if method == "CONNECT" {
+        let (h, p) = split_host_port(target, 443)?
+        host = h
+        port = p
+        origin_path = target.clone()
+    } else if parse_proxy_target(target)? is .Some((h, p, path)) {
+        host = h
+        port = p
+        origin_path = path
+    } else {
+        let .Some(host_hdr) = find_header(headers.view_of(), "Host") else {
+            fail .MissingHost
+        }
+        let (h, p) = split_host_port(host_hdr, 80)?
+        host = h
+        port = p
+    }
+
+    HttpRequest {
+        method,
+        target,
+        version,
+        headers,
+        body,
+        host,
+        port,
+        origin_path,
+    }
+}
+
+/// Parses the status line and headers of a raw HTTP/1.1 response.
+pub fn parse_response_meta(raw: str) -> HttpResponseMeta fails { ParseError } {
+    let sep = raw.find("\r\n\r\n") catch {
+        NotFound => fail .IncompleteHeaders,
+    }
+    let head = raw[0..sep].clone()
+    let lines = head.split("\r\n")
+    if lines.is_empty() {
+        fail .BadStartLine
+    }
+    let start_line: view str = lines[0]
+    let sp1 = start_line.find(" ") catch {
+        NotFound => fail .BadStartLine,
+    }
+    let version = start_line[0..sp1].clone()
+    let after1: view str = start_line[(sp1 + 1)..start_line.len()]
+    let sp2 = after1.find(" ") catch {
+        NotFound => after1.len(),
+    }
+    let status_str: view str = after1[0..sp2]
+    let status_u64 = std.num.parse_u64(status_str.to_owned()) catch {
+        Malformed { .. } => fail .BadStartLine,
+        std.Overflow { .. } => fail .BadStartLine,
+    }
+    if status_u64 < 100 || status_u64 > 999 {
+        fail .BadStartLine
+    }
+    let reason = if sp2 < after1.len() {
+        after1[(sp2 + 1)..after1.len()].trim().clone()
+    } else {
+        ""
+    }
+    let headers = parse_headers(lines.view_of(), 1)?
+    HttpResponseMeta {
+        version,
+        status: status_u64.to_u16(),
+        reason,
+        headers,
+    }
+}
+
+/// Serializes an HTTP request in origin-form suitable for forwarding upstream.
+/// Strips hop-by-hop `Proxy-Connection` and forces `Connection: close`.
+pub fn format_origin_request(req: HttpRequest) -> str {
+    let out = "${req.method} ${req.origin_path} HTTP/1.1\r\n"
+    let saw_host = false
+    for h in req.headers {
+        if std.text.eq_ignore_ascii_case(h.name, "Proxy-Connection") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Connection") {
+            continue
+        }
+        if std.text.eq_ignore_ascii_case(h.name, "Host") {
+            saw_host = true
+        }
+        out.push("${h.name}: ${h.value}\r\n")
+    }
+    if !saw_host {
+        if req.port == 80 {
+            out.push("Host: ${req.host}\r\n")
+        } else {
+            out.push("Host: ${req.host}:${req.port}\r\n")
+        }
+    }
+    out.push("Connection: close\r\n\r\n")
+    if !req.body.is_empty() {
+        out.push(req.body)
+    }
+    out
+}
+
+/// Formats a simple plain-text HTTP/1.1 error response.
+pub fn http_error_response(status: u16, reason: str, message: str) -> str {
+    let body = "$message\n"
+    "HTTP/1.1 $status $reason\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+}
+
+test "parse absolute-form proxy request and rewrite" {
+    let raw = "GET http://example.com:8080/search?q=blood HTTP/1.1\r\nHost: example.com:8080\r\nProxy-Connection: keep-alive\r\nUser-Agent: test\r\n\r\n"
+    let req = parse_request(raw)?
+    assert req.method == "GET"
+    assert req.host == "example.com"
+    assert req.port == 8080
+    assert req.origin_path == "/search?q=blood"
+    let fwd = format_origin_request(req)
+    assert fwd.starts_with("GET /search?q=blood HTTP/1.1\r\n")
+    assert !fwd.contains("Proxy-Connection")
+    assert fwd.contains("Connection: close\r\n")
+    assert fwd.contains("User-Agent: test\r\n")
+}
+
+test "parse POST request with body and content-length" {
+    let raw = "POST /api/items HTTP/1.1\r\nHost: 127.0.0.1:9000\r\nContent-Length: 11\r\n\r\nhello=world"
+    let req = parse_request(raw)?
+    assert req.method == "POST"
+    assert req.host == "127.0.0.1"
+    assert req.port == 9000
+    assert req.body == "hello=world"
+    assert content_length(req.headers.view_of()) == .Some(11)
+}
+
+test "parse CONNECT request" {
+    let raw = "CONNECT example.com:443 HTTP/1.1\r\nHost: example.com:443\r\n\r\n"
+    let req = parse_request(raw)?
+    assert req.method == "CONNECT"
+    assert req.host == "example.com"
+    assert req.port == 443
+}
+
+test "parse response metadata" {
+    let raw = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nnot found"
+    let meta = parse_response_meta(raw)?
+    assert meta.status == 404
+    assert meta.reason == "Not Found"
+    assert content_length(meta.headers.view_of()) == .Some(9)
+}
+
+test "split ipv6 host and port" {
+    let (h1, p1) = split_host_port("[::1]:8080", 80)?
+    assert h1 == "::1"
+    assert p1 == 8080
+    let (h2, p2) = split_host_port("[::1]", 80)?
+    assert h2 == "::1"
+    assert p2 == 80
+}

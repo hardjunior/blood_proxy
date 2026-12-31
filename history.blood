@@ -1,0 +1,211 @@
+/// In-memory HTTP traffic history store for inspecting and replaying requests.
+namespace blood_proxy
+
+/// A single captured proxy transaction.
+@derive(std.Json)
+pub struct TrafficEntry {
+    pub id: u64
+    pub method: str
+    pub host: str
+    pub port: u16
+    pub target: str
+    pub status: u16
+    pub req_bytes: u64
+    pub resp_bytes: u64
+    pub raw_request: str
+    pub raw_response: str
+}
+
+/// Ordered log of captured HTTP transactions.
+pub struct History {
+    pub entries: Vec<TrafficEntry>
+    pub next_id: u64
+}
+
+pub fn History.new() -> History {
+    History {
+        entries: [],
+        next_id: 1,
+    }
+}
+
+pub fn History.len(h: History) -> u64 {
+    h.entries.len()
+}
+
+pub fn History.record(
+    mut h: History,
+    req: HttpRequest,
+    status: u16,
+    raw_request: str,
+    raw_response: str,
+) -> u64 {
+    let id = h.next_id
+    h.next_id += 1
+    let entry = TrafficEntry {
+        id,
+        method: req.method.clone(),
+        host: req.host.clone(),
+        port: req.port,
+        target: req.origin_path.clone(),
+        status,
+        req_bytes: raw_request.len(),
+        resp_bytes: raw_response.len(),
+        raw_request: raw_request.clone(),
+        raw_response: raw_response.clone(),
+    }
+    h.entries.push(move entry)
+    id
+}
+
+/// Formats one entry as a compact single-line log row.
+pub fn format_entry_line(e: TrafficEntry) -> str {
+    "#${e.id} ${e.status} ${e.method} http://${e.host}:${e.port}${e.target} (req=${e.req_bytes}B resp=${e.resp_bytes}B)"
+}
+
+/// Structured traffic filter shared between the web portal, `/history.json`, and `mitmweb` export.
+pub struct TrafficFilter {
+    pub host: str
+    pub method: str
+    pub status: str
+    pub query: str
+}
+
+/// Checks whether a numeric HTTP status code matches a filter like "200", "3xx", "4xx", "5xx".
+pub fn status_matches(code: u16, filter: str) -> bool {
+    let f = std.text.ascii_lower_str(filter.trim())
+    if f.is_empty() {
+        return true
+    }
+    if f == "2xx" {
+        return code >= 200 && code < 300
+    }
+    if f == "3xx" {
+        return code >= 300 && code < 400
+    }
+    if f == "4xx" {
+        return code >= 400 && code < 500
+    }
+    if f == "5xx" {
+        return code >= 500 && code < 600
+    }
+    let parsed = std.num.parse_u64(f) catch {
+        Malformed { .. } => return true,
+        std.Overflow { .. } => return true,
+    }
+    code.to_u64() == parsed
+}
+
+/// Generates a `mitmproxy`/`mitmweb` filter expression from structured filter fields.
+pub fn build_mitm_filter(f: TrafficFilter) -> str {
+    let parts: Vec<str> = []
+    let h = f.host.trim()
+    if !h.is_empty() {
+        parts.push("~d $h")
+    }
+    let m = std.text.ascii_upper_str(f.method.trim())
+    if !m.is_empty() {
+        parts.push("~m $m")
+    }
+    let s = std.text.ascii_lower_str(f.status.trim())
+    if !s.is_empty() {
+        if s == "2xx" {
+            parts.push("~c 200-299")
+        } else if s == "3xx" {
+            parts.push("~c 300-399")
+        } else if s == "4xx" {
+            parts.push("~c 400-499")
+        } else if s == "5xx" {
+            parts.push("~c 500-599")
+        } else {
+            parts.push("~c $s")
+        }
+    }
+    let q = f.query.trim()
+    if !q.is_empty() {
+        parts.push("~u $q")
+    }
+    std.text.join(parts, " ")
+}
+
+/// Returns entries matching all populated fields in `filter`.
+priv fn History.filter_structured(h: History, filter: TrafficFilter) -> Vec<TrafficEntry> {
+    let host_needle = std.text.ascii_lower_str(filter.host.trim())
+    let method_needle = std.text.ascii_upper_str(filter.method.trim())
+    let query_needle = std.text.ascii_lower_str(filter.query.trim())
+    let out: Vec<TrafficEntry> = []
+    for e in h.entries {
+        if !host_needle.is_empty() {
+            let hay = std.text.ascii_lower_str(e.host)
+            if !hay.contains(host_needle) {
+                continue
+            }
+        }
+        if !method_needle.is_empty() {
+            if std.text.ascii_upper_str(e.method) != method_needle {
+                continue
+            }
+        }
+        if !status_matches(e.status, filter.status) {
+            continue
+        }
+        if !query_needle.is_empty() {
+            let url = std.text.ascii_lower_str("${e.host}${e.target}")
+            if !url.contains(query_needle) {
+                continue
+            }
+        }
+        out.push(e.clone())
+    }
+    out
+}
+
+/// Formats all entries matching `filter` as compact text lines.
+pub fn History.format_with_filter(h: History, filter: TrafficFilter) -> str {
+    let matched = h.filter_structured(filter)
+    let out = ""
+    for e in matched {
+        out.push(format_entry_line(e))
+        out.push("\n")
+    }
+    out
+}
+
+/// Serializes entries matching `filter` as a JSON array.
+pub fn History.to_json_with_filter(h: History, filter: TrafficFilter) -> str {
+    let matched = h.filter_structured(filter)
+    std.json.encode(matched)
+}
+
+test "history records and filters by host" {
+    let h = History.new()
+    let r1 = parse_request("GET http://alpha.local/one HTTP/1.1\r\nHost: alpha.local\r\n\r\n")?
+    let r2 = parse_request("POST http://beta.local:8080/api/items HTTP/1.1\r\nHost: beta.local:8080\r\n\r\nhi")?
+    let id1 = h.record(r1, 200, "req1", "resp12")
+    let id2 = h.record(r2, 201, "req2", "resp")
+    assert id1 == 1
+    assert id2 == 2
+    assert h.len() == 2
+    let beta_filter = TrafficFilter { host: "BETA", method: "", status: "", query: "" }
+    let only_beta = h.format_with_filter(beta_filter)
+    assert only_beta.contains("#2 201 POST http://beta.local:8080/api/items")
+    assert !only_beta.contains("alpha.local")
+    let json = h.to_json_with_filter(beta_filter)
+    assert json.starts_with("[")
+    assert json.contains("\"beta.local\"")
+    assert !json.contains("alpha.local")
+    let structured = h.to_json_with_filter(TrafficFilter {
+        host: "beta",
+        method: "POST",
+        status: "2xx",
+        query: "/api/",
+    })
+    assert structured.contains("\"beta.local\"")
+    let mitm_expr = build_mitm_filter(TrafficFilter {
+        host: "example.com",
+        method: "get",
+        status: "3xx",
+        query: "/api",
+    })
+    assert mitm_expr == "~d example.com ~m GET ~c 300-399 ~u /api"
+}

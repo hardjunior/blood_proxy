@@ -1,0 +1,268 @@
+/// Clean-room HTTP/1.1 forwarding proxy built on `std.sys.Net` and `std.sys.Dns`.
+namespace blood_proxy
+
+/// Reads bytes from a socket until `\r\n\r\n` and then reads body up to `Content-Length`
+/// (or until EOF if `read_to_eof` is true and no `Content-Length` is present).
+pub fn read_http_raw(
+    fd: std.os.Fd,
+    max_bytes: u64,
+    read_to_eof: bool,
+) -> str needs { std.sys.Net } fails { std.sys.IoError, std.Malformed } {
+    let buf = std.bytes.Bytes.with_capacity(4096)
+    let header_end: Option<u64> = .None
+    let expected_total: Option<u64> = .None
+
+    while buf.len() < max_bytes {
+        let remaining = max_bytes - buf.len()
+        let chunk = if remaining > 8192 { 8192 } else { remaining }
+        let n = std.sys.Net.recv_upto(fd, mut buf, chunk)?
+        if n == 0 {
+            break
+        }
+        let text = std.text.from_utf8_slice(buf.view_of()) catch {
+            Malformed { .. } => continue,
+        }
+        if header_end.is_none() {
+            let sep = text.find("\r\n\r\n") catch {
+                NotFound => continue,
+            }
+            header_end = .Some(sep + 4)
+            let head = text[0..sep].clone()
+            let lines = head.split("\r\n")
+            for i in 1..lines.len() {
+                let line: view str = lines[i]
+                let colon = line.find(":") catch {
+                    NotFound => continue,
+                }
+                let name: view str = line[0..colon].trim()
+                if std.text.eq_ignore_ascii_case(name, "Content-Length") {
+                    let v: view str = line[(colon + 1)..line.len()].trim()
+                    let cl = std.num.parse_u64(v) catch {
+                        Malformed { .. } => continue,
+                        std.Overflow { .. } => continue,
+                    }
+                    expected_total = .Some((sep + 4) + cl)
+                }
+            }
+        }
+        if expected_total is .Some(total) {
+            if buf.len() >= total {
+                break
+            }
+        } else if !read_to_eof && header_end.is_some() {
+            break
+        }
+    }
+    buf.to_str()?
+}
+
+/// Resolves a host name or IP literal to a `SocketAddr`.
+pub fn resolve_upstream(host: str, port: u16) -> std.sys.SocketAddr needs { std.sys.Dns } fails { std.sys.DnsError, std.Malformed } {
+    let direct = try std.sys.SocketAddr.parse_ip(host, port)
+    if direct is .Ok(addr) {
+        return addr
+    }
+    let addrs = std.sys.Dns.resolve(host)?
+    if addrs.is_empty() {
+        fail std.Malformed { at: 0 }
+    }
+    std.sys.SocketAddr.parse_ip(addrs[0], port)?
+}
+
+/// Forwards a parsed HTTP/1.1 request to the upstream server and returns the raw response.
+pub fn forward_request(
+    req: HttpRequest,
+) -> str needs { std.sys.Net, std.sys.Dns } fails { std.sys.IoError, std.sys.DnsError, std.Malformed } {
+    let addr = resolve_upstream(req.host, req.port)?
+    let upstream = std.sys.Net.connect(addr, .None)?
+    defer std.sys.Net.close_quiet(move upstream)
+    let wire = format_origin_request(req)
+    std.sys.Net.send(upstream, wire)?
+    read_http_raw(upstream, 4 * 1024 * 1024, true)?
+}
+
+/// Returns true when the request targets this proxy's built-in dashboard/API instead of an upstream.
+pub fn is_dashboard_request(req: HttpRequest, listen_port: u16) -> bool {
+    if req.host == "blood.proxy" {
+        return true
+    }
+    if (req.host == "127.0.0.1" || req.host == "localhost" || req.host == "::1") && req.port == listen_port {
+        return true
+    }
+    false
+}
+
+/// Sends a JSON response over a client socket.
+priv fn send_json(fd: std.os.Fd, body: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+    std.sys.Net.send(fd, resp)?
+}
+
+/// Handles one incoming proxy client connection and logs the transaction to `history`.
+pub fn handle_client(
+    move client: std.os.Fd,
+    mut history: History,
+    listen_port: u16,
+) -> str needs { std.sys.Net, std.sys.Dns, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    defer std.sys.Net.close_quiet(move client)
+    let raw_req = read_http_raw(client, 1024 * 1024, false) catch {
+        std.sys.IoError { .. } => return "[io-error] failed reading request",
+        std.Malformed { .. } => {
+            std.sys.Net.send(client, http_error_response(400, "Bad Request", "Non-UTF-8 request"))?
+            return "[400] non-UTF-8 request"
+        },
+    }
+    if raw_req.is_empty() {
+        return "[empty] closed without data"
+    }
+    let req = parse_request(raw_req) catch {
+        _ => {
+            std.sys.Net.send(client, http_error_response(400, "Bad Request", "Malformed HTTP/1.1 request"))?
+            return "[400] malformed request"
+        },
+    }
+    if req.method == "GET" && is_dashboard_request(req, listen_port) {
+        if req.origin_path.starts_with("/api/status") {
+            let st = collect_portal_status(listen_port, history.len())
+            send_json(client, std.json.encode(st))?
+            return "[portal] GET /api/status"
+        }
+        if req.origin_path.starts_with("/api/start-mitmweb") {
+            let raw_vf = extract_query_param(req.origin_path, "filter")
+            let vf = if raw_vf.is_empty() {
+                build_mitm_filter(filter_from_path(req.origin_path))
+            } else {
+                raw_vf
+            }
+            let res = run_portal_action(mitmweb_action_args(8082, 8081, vf))
+            send_json(client, std.json.encode(res))?
+            return "[portal] start-mitmweb ok=${res.ok}"
+        }
+        if req.origin_path.starts_with("/api/open-chrome") {
+            let url = extract_query_param(req.origin_path, "url")
+            let port_s = extract_query_param(req.origin_path, "port")
+            let p: u16 = 8082
+            if !port_s.is_empty() {
+                let pv_opt: Option<u64> = try std.num.parse_u64(port_s)
+                if pv_opt is .Some(pv) {
+                    if pv > 0 && pv <= 65535 {
+                        p = pv.to_u16()
+                    }
+                }
+            }
+            let res = run_portal_action(chrome_action_args(p, url))
+            send_json(client, std.json.encode(res))?
+            return "[portal] open-chrome ok=${res.ok}"
+        }
+        if req.origin_path.starts_with("/api/launch-app") {
+            let exe = extract_query_param(req.origin_path, "exe")
+            let app_args = extract_query_param(req.origin_path, "args")
+            let port_s = extract_query_param(req.origin_path, "port")
+            if !is_exe_path(exe) {
+                let bad = ActionResult { ok: false, message: "Informe um caminho valido terminado em .exe" }
+                send_json(client, std.json.encode(bad))?
+                return "[portal] launch-app rejected non-exe"
+            }
+            let p: u16 = 8082
+            if !port_s.is_empty() {
+                let pv_opt: Option<u64> = try std.num.parse_u64(port_s)
+                if pv_opt is .Some(pv) {
+                    if pv > 0 && pv <= 65535 {
+                        p = pv.to_u16()
+                    }
+                }
+            }
+            let res = run_portal_action(app_action_args(exe, p, app_args))
+            send_json(client, std.json.encode(res))?
+            return "[portal] launch-app ok=${res.ok}"
+        }
+        if req.origin_path.starts_with("/history.json") {
+            let filter = filter_from_path(req.origin_path)
+            send_json(client, history.to_json_with_filter(filter))?
+            return "[portal] GET ${req.origin_path} (${history.len()} entries, json)"
+        }
+        if req.origin_path.starts_with("/history") {
+            let filter = filter_from_path(req.origin_path)
+            let body = "blood_proxy history (${history.len()} entries)\n\n${history.format_with_filter(filter)}"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+            std.sys.Net.send(client, resp)?
+            return "[portal] GET ${req.origin_path} (${history.len()} entries)"
+        }
+        let body = portal_html(listen_port)
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: ${body.len()}\r\nConnection: close\r\n\r\n$body"
+        std.sys.Net.send(client, resp)?
+        return "[portal] GET ${req.origin_path} (html)"
+    }
+    if req.method == "CONNECT" {
+        let msg = "CONNECT tunneling (HTTPS MITM) is intentionally disabled in blood_proxy. Use mitmweb via the portal on http://127.0.0.1:$listen_port/."
+        let resp = http_error_response(501, "Not Implemented", msg)
+        let id = history.record(req, 501, raw_req, resp)
+        std.sys.Net.send(client, resp)?
+        return "#$id 501 CONNECT ${req.host}:${req.port} (disabled)"
+    }
+    let raw_resp = forward_request(req) catch {
+        std.sys.IoError { .. } => {
+            let resp = http_error_response(502, "Bad Gateway", "Upstream connection failed")
+            let id = history.record(req, 502, raw_req, resp)
+            std.sys.Net.send(client, resp)?
+            return "#$id 502 ${req.method} ${req.host}:${req.port}${req.origin_path}"
+        },
+        std.Malformed { .. } => {
+            let resp = http_error_response(502, "Bad Gateway", "Invalid upstream response")
+            let id = history.record(req, 502, raw_req, resp)
+            std.sys.Net.send(client, resp)?
+            return "#$id 502 ${req.method} ${req.host}:${req.port}${req.origin_path}"
+        },
+        _ => {
+            let resp = http_error_response(502, "Bad Gateway", "DNS resolution failed")
+            let id = history.record(req, 502, raw_req, resp)
+            std.sys.Net.send(client, resp)?
+            return "#$id 502 DNS ${req.host}"
+        },
+    }
+    let status: u16 = 0
+    if (try parse_response_meta(raw_resp)) is .Ok(meta) {
+        status = meta.status
+    }
+    let id = history.record(req, status, raw_req, raw_resp)
+    std.sys.Net.send(client, raw_resp)?
+    "#$id $status ${req.method} http://${req.host}:${req.port}${req.origin_path} (req=${raw_req.len()}B resp=${raw_resp.len()}B)"
+}
+
+/// Runs the HTTP/1.1 debugging proxy & guided portal loop on `127.0.0.1:<port>`.
+pub fn serve_proxy(
+    port: u16,
+    auto_open: bool,
+) needs { std.sys.Net, std.sys.Dns, std.sys.Stdio, std.sys.Fs, std.sys.Env, std.sys.Process } fails { std.sys.IoError } {
+    let listener = std.sys.Net.listen(std.sys.SocketAddr.localhost(port), std.sys.ListenOptions {})?
+    defer std.sys.Net.close_quiet(move listener)
+    let history = History.new()
+    std.sys.Stdio.write_out("blood_proxy listening on http://127.0.0.1:$port\n")?
+    std.sys.Stdio.write_out("Portal Guiado: http://127.0.0.1:$port/\n")?
+    std.sys.Stdio.write_out("HTTP/1.1 forwarding enabled; use mitmweb button in the portal for HTTPS.\n")?
+    if auto_open {
+        open_browser_url("http://127.0.0.1:$port/") catch {
+            std.sys.IoError { .. } => std.sys.Stdio.eprintln("Aviso: nao foi possivel abrir o navegador automaticamente."),
+        }
+    }
+    loop {
+        let client = std.sys.Net.accept(listener)?
+        let line = try handle_client(move client, mut history, port)
+        match line {
+            .Ok(s) => std.sys.Stdio.write_out("$s\n")?,
+            .Err(_) => std.sys.Stdio.write_out("[io-error] client dropped\n")?,
+        }
+    }
+}
+
+test "dashboard detection prevents self-loop" {
+    let self_req = parse_request("GET / HTTP/1.1\r\nHost: 127.0.0.1:8080\r\n\r\n")?
+    assert is_dashboard_request(self_req, 8080)
+    assert !is_dashboard_request(self_req, 9090)
+    let local_req = parse_request("GET /history.json HTTP/1.1\r\nHost: localhost:8080\r\n\r\n")?
+    assert is_dashboard_request(local_req, 8080)
+    let virtual_req = parse_request("GET http://blood.proxy/history HTTP/1.1\r\nHost: blood.proxy\r\n\r\n")?
+    assert is_dashboard_request(virtual_req, 8080)
+    let ext_req = parse_request("GET http://example.com/ HTTP/1.1\r\nHost: example.com\r\n\r\n")?
+    assert !is_dashboard_request(ext_req, 8080)
+}

@@ -1,0 +1,5 @@
+Package {
+    name: "blood_proxy"
+    version: "0.1.0"
+    entry: "blood_proxy.main"
+}
